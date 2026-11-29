@@ -33,6 +33,15 @@ const fn f(ru: &'static str, en: &'static str) -> Item {
 
 pub const VERSIONS: &[Version] = &[
     Version {
+        version: "1.4.1",
+        date: (29, 11),
+        items: &[
+            n("«Своя нейросеть»: вставьте ключ любой нейросети (OpenAI, Claude, OpenRouter, DeepSeek…) — программа сама узнает сервис и покажет его модели.", "Own AI: paste a key of any AI (OpenAI, Claude, OpenRouter, DeepSeek…), and the app recognizes the service and shows its models."),
+            n("Настройка «Запасная нейросеть»: если выбранная не ответила, вопрос сразу уходит в другую, к которой есть ключ. Её можно выключить.", "The Spare AI setting: if the chosen AI did not answer, the question goes straight to another one that has a key. It can be switched off."),
+            b("Запасная нейросеть выручает не только при лимите, но и когда сервис перегружен, долго молчит или выдаёт ошибку — в том числе если основная Gemini.", "The spare AI helps not only at the limit but also when a service is overloaded, silent for too long or gives an error, including when Gemini is the main one."),
+        ],
+    },
+    Version {
         version: "1.4.0",
         date: (20, 11),
         items: &[

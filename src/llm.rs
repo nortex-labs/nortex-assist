@@ -1,6 +1,7 @@
-//! Gemini and Groq streaming clients, request sanitising and error texts.
+//! Gemini, Groq and own (OpenAI-compatible) streaming clients, switching to a spare
+//! service, request sanitising and error texts.
 
-use crate::config::{Config, GROQ_MODEL};
+use crate::config::{Config, Provider, GROQ_MODEL};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -252,15 +253,49 @@ pub fn explain_error(groq: bool, msg: &str) -> String {
     msg.to_string()
 }
 
+/// The error in plain words for any service.
+pub fn explain_for(cfg: &Config, p: Provider, msg: &str) -> String {
+    match p {
+        Provider::Groq => explain_error(true, msg),
+        Provider::Gemini => explain_error(false, msg),
+        _ => explain_other(&cfg.name_of(p), msg),
+    }
+}
+
+fn explain_other(name: &str, msg: &str) -> String {
+    let n = [("name", name)];
+    let t = crate::i18n::trf;
+    if re_is(r"\[40[13]\]|invalid[_ ]api[_ ]key|invalid api key|authentication|unauthori[sz]ed|incorrect api key", msg) { return t("Неверный или заблокированный API-ключ {name}.", &n); }
+    // no plan on the account (Mistral's API is paid only) or no money left
+    if re_is(r"subscription|\[402\]|payment required|insufficient|credits", msg) {
+        return t("{name}: на аккаунте нет тарифа или кончились деньги.", &n);
+    }
+    if re_is(r"\[429\]|rate[_ ]limit|quota|too many requests", msg) { return t("Лимит {name}. Подожди немного и повтори.", &n); }
+    if re_is(r"(image|vision|multimodal|multi-modal).{0,40}(not supported|unsupported|does not support)|(not support|unsupported|does not support).{0,40}(image|vision)", msg) { return t("{name}: эта модель не понимает картинки.", &n); }
+    if re_is(r"model.{0,60}(not found|does not exist|not available|decommissioned|invalid)|unknown model|no such model|\[404\]", msg) { return t("{name}: такой модели нет. Выбери другую в настройках.", &n); }
+    if re_is(r"\[50[234]\]|overload|temporarily unavailable|high demand|capacity", msg) { return t("{name}: сервис перегружен. Повтори позже.", &n); }
+    if re_is(r"timeout|aborted", msg) { return t("{name}: нет ответа вовремя.", &n); }
+    if re_is(r"fetch failed|ERR_INTERNET|ERR_NAME|ERR_CONNECTION|ERR_NETWORK|ERR_PROXY", msg) { return t("Нет связи с {name}.", &n); }
+    msg.to_string()
+}
+
 fn transport_error(e: ureq::Error) -> String {
     match e {
         ureq::Error::Status(code, resp) => {
             let body: Value = resp.into_json().unwrap_or(Value::Null);
-            body["error"]["message"]
+            let msg = body["error"]["message"]
                 .as_str()
                 .or_else(|| body["error"]["code"].as_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| code.to_string())
+                .or_else(|| body["error"].as_str())
+                .or_else(|| body["message"].as_str())
+                .or_else(|| body["detail"].as_str())
+                .map(str::to_string);
+            // the status goes along: services word their limits differently, the code is the same
+            match msg {
+                Some(m) if !m.contains(&code.to_string()) => format!("{m} [{code}]"),
+                Some(m) => m,
+                None => format!("[{code}]"),
+            }
         }
         other => {
             let s = other.to_string();
@@ -290,90 +325,136 @@ fn read_sse(resp: ureq::Response, cancel: &dyn Fn() -> bool, mut f: impl FnMut(&
     Ok(())
 }
 
-/// A finished answer. `fallback` is set when Gemini answered instead of Groq, with the reason.
+/// A finished answer. `fallback` is set when a spare service answered instead of the chosen one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reply {
     pub text: String,
-    pub fallback: Option<Fallback>,
+    pub fallback: Option<Handover>,
 }
 
-/// Why a Groq question went to Gemini (shown under the answer).
+/// Who answered instead of whom, and why (shown under the answer).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Handover {
+    pub why: Fallback,
+    pub by: String,
+    pub from: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fallback {
     Limit,
     Busy,
     Images,
+    Slow,
+    Error,
 }
 
 fn fallback_reason(e: &str) -> Fallback {
     if re_is(r"не более трёх изображений|at most three images", e) {
         Fallback::Images
-    } else if re_is(r"502|503|504|overload|temporarily unavailable", e) {
-        Fallback::Busy
-    } else {
+    } else if re_is(r"subscription|402|insufficient|credits", e) {
+        Fallback::Error
+    } else if re_is(r"429|rate[_ ]limit|quota|too many requests|request too large|RESOURCE_EXHAUSTED", e) {
         Fallback::Limit
+    } else if re_is(r"502|503|504|overload|temporarily unavailable|high demand|unavailable|capacity", e) {
+        Fallback::Busy
+    } else if re_is(r"timeout|timed out|aborted", e) {
+        Fallback::Slow
+    } else {
+        Fallback::Error
     }
 }
 
 /// The answer came back empty because the model spent its whole size on thinking.
 const THOUGHT_TOO_LONG: &str = "\u{2063}thought-too-long";
 
-/// Groq errors after which the same question goes to Gemini: limits, a request too big for the
-/// account, an overloaded service, more pictures than Groq takes.
-fn groq_should_hand_over(e: &str) -> bool {
-    re_is(r"429|rate[_ ]limit|quota|too many requests|request too large|reduce max_tokens|502|503|504|overload|temporarily unavailable|не более трёх изображений|at most three images", e)
+/// Errors that a spare service could help with: limits, a request too big for the account,
+/// an overloaded service, more pictures than Groq takes. Used for the "add another key" offer.
+fn limit_like(e: &str) -> bool {
+    re_is(r"429|rate[_ ]limit|quota|too many requests|request too large|reduce max_tokens|502|503|504|overload|temporarily unavailable|high demand|RESOURCE_EXHAUSTED|не более трёх изображений|at most three images", e)
 }
 
+/// The chosen service first; when it cannot answer and nothing has been shown yet, the same
+/// question (with the pictures and the dialog) goes to the spare services in turn. The next
+/// question starts with the chosen service again.
 pub fn ask(cfg: &Config, req: &Request, on_chunk: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<Reply, String> {
     let req = sanitize(req)?;
-    let groq = cfg.is_groq();
+    let main = cfg.provider();
+    let spares = cfg.spares();
     let started = Cell::new(false);
     let cb = |t: &str| {
         started.set(true);
         on_chunk(t);
     };
+    // with nowhere to switch to, waiting for the limit to pass is worth it
+    let first = ask_one(cfg, main, &req, spares.is_empty(), &started, &cb, cancel);
+    let err = match first {
+        Ok(text) => return Ok(Reply { text, fallback: None }),
+        Err(e) => e,
+    };
+    if cancel() || started.get() {
+        return Err(explain_for(cfg, main, &err));
+    }
+    if spares.is_empty() {
+        // switching is on, but there is no other key: say so, with a button that adds one
+        if cfg.auto_switch() && limit_like(&err) {
+            return Err(no_fallback_text(cfg, main, &err));
+        }
+        return Err(explain_for(cfg, main, &err));
+    }
+    let why = fallback_reason(&err);
+    crate::logging::log_err(&format!("{} failed, trying spares: {}", main.id(), take_chars(&err, 200)));
+    let mut tried: Vec<String> = Vec::new();
+    for p in spares {
+        match ask_one(cfg, p, &req, false, &started, &cb, cancel) {
+            Ok(text) => return Ok(Reply { text, fallback: Some(Handover { why, by: cfg.name_of(p), from: cfg.name_of(main) }) }),
+            Err(e) => {
+                if cancel() || started.get() {
+                    return Err(explain_for(cfg, p, &e));
+                }
+                tried.push(format!("{}: {}", cfg.name_of(p), explain_for(cfg, p, &e)));
+            }
+        }
+    }
+    Err(format!("{}\n{}", explain_for(cfg, main, &err), crate::i18n::trf("Запасные тоже не ответили — {list}", &[("list", &tried.join("; "))])))
+}
+
+/// One service, with its own quick retries. Errors come back raw (for the switching decision).
+/// `patient`: also wait out short limits and overloads (when there is no spare to switch to).
+fn ask_one(cfg: &Config, p: Provider, req: &Request, patient: bool, started: &Cell<bool>, cb: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<String, String> {
     let mut cap: Option<u32> = None;
     let mut think = true;
     for attempt in 1.. {
-        let res = if groq { groq_once(cfg, &req, cap, think, &cb, cancel) } else { gemini_once(cfg, &req, think, &cb, cancel) };
-        match res {
-            Ok(a) => return Ok(Reply { text: a, fallback: None }),
-            Err(e) => {
-                // the long thinking used up the whole answer size and nothing was left for the answer
-                // itself: the same question again, answered straight away
-                if e == THOUGHT_TOO_LONG {
-                    if think && !cancel() {
-                        think = false;
-                        continue;
-                    }
-                    return Err(if groq { crate::i18n::tr("Groq вернул пустой ответ.") } else { crate::i18n::tr("Пустой ответ (MAX_TOKENS)") });
-                }
-                // Groq counts the requested output size against a per-minute limit of the account:
-                // when it says "request too large", ask again for a smaller answer
-                if groq && cap.is_none() && !started.get() && !cancel() && re_is(r"(?i)request too large|reduce max_tokens", &e) {
-                    cap = Some(900);
-                    continue;
-                }
-                // Groq is out of its limit: this one question goes to Gemini right away (with the
-                // pictures and the dialog), the next one is Groq's again
-                let hand_over = groq && !started.get() && !cancel() && groq_should_hand_over(&e);
-                if hand_over && !cfg.gemini_key.trim().is_empty() {
-                    return gemini_fallback(cfg, &req, fallback_reason(&e), on_chunk, cancel);
-                }
-                let retryable = if groq {
-                    re_is(r"429|rate[_ ]limit|502|503|504|overload|temporarily unavailable", &e)
-                } else {
-                    re_is(r"503|overload|high demand|unavailable", &e)
-                };
-                if cancel() || started.get() || !retryable || attempt >= 3 {
-                    // no Gemini key to hand over to: say so, with a button that adds one
-                    return Err(if hand_over { no_fallback_text(&e) } else { explain_error(groq, &e) });
-                }
-                // Groq says how long to wait ("Please try again in 7.66s"); short waits are worth it
-                let wait = retry_after(&e).filter(|w| *w <= 20.0).map(|w| Duration::from_secs_f32(w + 0.3));
-                std::thread::sleep(wait.unwrap_or(Duration::from_millis(if groq { 1600 } else { 2000 })));
+        let res = match p {
+            Provider::Gemini => gemini_once(cfg, req, think, cb, cancel),
+            _ => chat_once(cfg, p, req, cap, think, cb, cancel),
+        };
+        let e = match res {
+            Ok(a) => return Ok(a),
+            Err(e) => e,
+        };
+        // the long thinking used up the whole answer size and nothing was left for the answer
+        // itself: the same question again, answered straight away
+        if e == THOUGHT_TOO_LONG {
+            if think && !cancel() {
+                think = false;
+                continue;
             }
+            return Err(crate::i18n::trf("Пустой ответ от {name}.", &[("name", &cfg.name_of(p))]));
         }
+        // Groq counts the requested output size against a per-minute limit of the account:
+        // when it says "request too large", ask again for a smaller answer
+        if p != Provider::Gemini && cap.is_none() && !started.get() && !cancel() && re_is(r"request too large|reduce max_tokens", &e) {
+            cap = Some(900);
+            continue;
+        }
+        let retryable = re_is(r"429|rate[_ ]limit|502|503|504|overload|temporarily unavailable|high demand|unavailable", &e);
+        if !patient || cancel() || started.get() || !retryable || attempt >= 3 {
+            return Err(e);
+        }
+        // Groq says how long to wait ("Please try again in 7.66s"); short waits are worth it
+        let wait = retry_after(&e).filter(|w| *w <= 20.0).map(|w| Duration::from_secs_f32(w + 0.3));
+        std::thread::sleep(wait.unwrap_or(Duration::from_millis(if p == Provider::Groq { 1600 } else { 2000 })));
     }
     unreachable!()
 }
@@ -386,75 +467,143 @@ fn retry_after(e: &str) -> Option<f32> {
     Some(m * 60.0 + sec)
 }
 
-/// The marker the window looks for to offer the "add a Gemini key" button under an error.
-pub const NEED_GEMINI_KEY: &str = "\u{2063}gemini-key";
+/// The marker the window looks for to offer the "add another key" button under an error.
+pub const NEED_OTHER_KEY: &str = "\u{2063}other-key";
 
-fn no_fallback_text(e: &str) -> String {
-    format!("{}\n{}{NEED_GEMINI_KEY}", explain_error(true, e), crate::i18n::tr("Добавь ключ Gemini — тогда в такие моменты будет отвечать Gemini."))
-}
-
-/// Gemini with the model chosen for it in the settings (3.5 Flash-Lite by default), a couple of tries.
-fn gemini_fallback(cfg: &Config, req: &Request, why: Fallback, on_chunk: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<Reply, String> {
-    let mut g = cfg.clone();
-    g.provider = "gemini".into();
-    if !g.model.trim().to_lowercase().starts_with("gemini-") {
-        g.model.clear(); // the default Gemini model
-    }
-    let started = Cell::new(false);
-    let cb = |t: &str| {
-        started.set(true);
-        on_chunk(t);
-    };
-    let mut think = true;
-    for attempt in 1.. {
-        match gemini_once(&g, req, think, &cb, cancel) {
-            Ok(a) => return Ok(Reply { text: a, fallback: Some(why) }),
-            Err(e) if e == THOUGHT_TOO_LONG && think && !cancel() => think = false,
-            Err(e) => {
-                let e = if e == THOUGHT_TOO_LONG { crate::i18n::tr("Пустой ответ (MAX_TOKENS)") } else { e };
-                if cancel() || started.get() || !re_is(r"503|overload|high demand|unavailable", &e) || attempt >= 2 {
-                    return Err(crate::i18n::trf("У Groq кончился лимит, а Gemini не ответила: {e}", &[("e", &explain_error(false, &e))]));
-                }
-                std::thread::sleep(Duration::from_millis(2000));
-            }
-        }
-    }
-    unreachable!()
+fn no_fallback_text(cfg: &Config, p: Provider, e: &str) -> String {
+    format!("{}\n{}{NEED_OTHER_KEY}", explain_for(cfg, p, e), crate::i18n::tr("Добавь ключ ещё одной нейросети — тогда в такие моменты будет отвечать она."))
 }
 
 /// Settings "check key" button: a cheap request that needs a valid key but generates nothing.
-/// Ok holds the success text; Err the problem in plain words.
-pub fn check_key(groq: bool, key: &str, model: &str) -> Result<String, String> {
+/// Ok holds the success text; Err the problem in plain words. (An own service: `custom_models`.)
+pub fn check_key(p: Provider, key: &str, model: &str) -> Result<String, String> {
     let key = key.trim();
     if key.is_empty() {
         return Err(crate::i18n::tr("Ключ не введён."));
     }
     let timeout = Duration::from_secs(15);
-    if groq {
-        let resp = ureq::get(&format!("{}/models", origin("NORTEX_GROQ_ORIGIN", GROQ_ORIGIN)))
-            .set("authorization", &format!("Bearer {key}"))
-            .timeout(timeout)
-            .call()
-            .map_err(|e| explain_error(true, &transport_error(e)))?;
-        let list: Value = resp.into_json().map_err(|e| crate::i18n::trf("Непонятный ответ Groq: {e}", &[("e", &e.to_string())]))?;
-        let has_model = list["data"].as_array().is_some_and(|a| a.iter().any(|m| m["id"].as_str() == Some(GROQ_MODEL)));
-        if has_model {
-            Ok(crate::i18n::tr("Ключ работает"))
-        } else {
-            Err(crate::i18n::trf("Ключ работает, но модель {m} сейчас недоступна", &[("m", GROQ_MODEL)]))
+    match p {
+        Provider::Groq => {
+            let list = model_list(&origin("NORTEX_GROQ_ORIGIN", GROQ_ORIGIN), key).map_err(|e| explain_error(true, &e))?;
+            if list.iter().any(|m| m["id"].as_str() == Some(GROQ_MODEL)) {
+                Ok(crate::i18n::tr("Ключ работает"))
+            } else {
+                Err(crate::i18n::trf("Ключ работает, но модель {m} сейчас недоступна", &[("m", GROQ_MODEL)]))
+            }
         }
+        Provider::Gemini => {
+            let model = if model.trim().is_empty() { DEFAULT_MODEL } else { model.trim() };
+            if !Regex::new(r"(?i)^gemini-[a-z0-9.\-]+$").unwrap().is_match(model) {
+                return Err(crate::i18n::tr("Недопустимое имя модели"));
+            }
+            let url = format!("{}/v1beta/models/{model}", origin("NORTEX_GEMINI_ORIGIN", GEMINI_ORIGIN));
+            match ureq::get(&url).set("x-goog-api-key", key).timeout(timeout).call() {
+                Ok(_) => Ok(crate::i18n::trf("Ключ работает, модель {m} доступна", &[("m", model)])),
+                Err(ureq::Error::Status(404, _)) => Err(crate::i18n::trf("Ключ работает, но модель {m} не найдена", &[("m", model)])),
+                Err(e) => Err(explain_error(false, &transport_error(e))),
+            }
+        }
+        Provider::Custom => Err(String::new()),
+    }
+}
+
+/// The request with the key of an OpenAI-compatible service (Claude also wants its own headers).
+fn authorized(req: ureq::Request, base: &str, key: &str) -> ureq::Request {
+    let req = req.set("authorization", &format!("Bearer {key}"));
+    if base.contains("anthropic.com") {
+        req.set("x-api-key", key).set("anthropic-version", "2023-06-01")
     } else {
-        let model = if model.trim().is_empty() { DEFAULT_MODEL } else { model.trim() };
-        if !Regex::new(r"(?i)^gemini-[a-z0-9.\-]+$").unwrap().is_match(model) {
-            return Err(crate::i18n::tr("Недопустимое имя модели"));
-        }
-        let url = format!("{}/v1beta/models/{model}", origin("NORTEX_GEMINI_ORIGIN", GEMINI_ORIGIN));
-        match ureq::get(&url).set("x-goog-api-key", key).timeout(timeout).call() {
-            Ok(_) => Ok(crate::i18n::trf("Ключ работает, модель {m} доступна", &[("m", model)])),
-            Err(ureq::Error::Status(404, _)) => Err(crate::i18n::trf("Ключ работает, но модель {m} не найдена", &[("m", model)])),
-            Err(e) => Err(explain_error(false, &transport_error(e))),
+        req
+    }
+}
+
+/// GET {base}/models → the "data" array. Err holds the raw error.
+fn model_list(base: &str, key: &str) -> Result<Vec<Value>, String> {
+    let resp = authorized(ureq::get(&format!("{base}/models")), base, key).timeout(Duration::from_secs(15)).call().map_err(transport_error)?;
+    let list: Value = resp.into_json().map_err(|e| format!("bad json: {e}"))?;
+    Ok(list["data"].as_array().cloned().or_else(|| list.as_array().cloned()).unwrap_or_default())
+}
+
+/// What a pasted key belongs to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyKind {
+    /// one of the services built into the program
+    Builtin(Provider),
+    /// a known OpenAI-compatible service: its name and address
+    Service(&'static str, &'static str),
+    Unknown,
+}
+
+/// Known services by the start of their keys. The address is the one before /chat/completions.
+const SERVICES: [(&str, &str, &str); 10] = [
+    (r"^sk-or-", "OpenRouter", "https://openrouter.ai/api/v1"),
+    (r"^sk-ant-", "Claude", "https://api.anthropic.com/v1"),
+    (r"^csk-", "Cerebras", "https://api.cerebras.ai/v1"),
+    (r"^xai-", "Grok", "https://api.x.ai/v1"),
+    (r"^nvapi-", "NVIDIA", "https://integrate.api.nvidia.com/v1"),
+    (r"^hf_", "Hugging Face", "https://router.huggingface.co/v1"),
+    (r"^pplx-", "Perplexity", "https://api.perplexity.ai"),
+    (r"^tgp_v1_", "Together", "https://api.together.xyz/v1"),
+    (r"^sk-[0-9a-f]{32}$", "DeepSeek", "https://api.deepseek.com/v1"),
+    (r"^sk-", "OpenAI", "https://api.openai.com/v1"),
+];
+
+/// Guesses the service by the look of the key, without sending it anywhere.
+pub fn detect_key(key: &str) -> KeyKind {
+    let k = key.trim();
+    if k.starts_with("gsk_") {
+        return KeyKind::Builtin(Provider::Groq);
+    }
+    if k.starts_with("AIza") {
+        return KeyKind::Builtin(Provider::Gemini);
+    }
+    for (re, name, url) in SERVICES {
+        if Regex::new(re).unwrap().is_match(k) {
+            return KeyKind::Service(name, url);
         }
     }
+    // Mistral keys are 32 letters and digits without any prefix
+    if Regex::new(r"^[A-Za-z0-9]{32}$").unwrap().is_match(k) {
+        return KeyKind::Service("Mistral", "https://api.mistral.ai/v1");
+    }
+    KeyKind::Unknown
+}
+
+/// The name of a service by its address: a known one, a local program, else the site.
+pub fn name_for_url(url: &str) -> String {
+    let u = url.trim().trim_end_matches('/').to_lowercase();
+    if let Some((_, name, _)) = SERVICES.iter().find(|(_, _, base)| base.to_lowercase() == u) {
+        return name.to_string();
+    }
+    let host = u.split("://").nth(1).unwrap_or(&u).split('/').next().unwrap_or("").to_string();
+    if host.ends_with(":11434") {
+        return "Ollama".into();
+    }
+    if host.ends_with(":1234") {
+        return "LM Studio".into();
+    }
+    let host = host.split(':').next().unwrap_or("");
+    host.strip_prefix("api.").unwrap_or(host).to_string()
+}
+
+/// Own service: the key is checked by asking for its models. Ok = the models worth offering
+/// (newest first, free ones of OpenRouter first, no speech/picture/embedding models).
+pub fn custom_models(url: &str, key: &str) -> Result<Vec<String>, String> {
+    let name = name_for_url(url);
+    let list = model_list(url, key.trim()).map_err(|e| explain_other(&name, &e))?;
+    let skip = Regex::new(r"(?i)embed|tts|whisper|dall-e|moderation|audio|realtime|transcri|imagen|image-gen|gpt-image|search|davinci|babbage|guard|rerank|speech|sora|-ocr").unwrap();
+    // the service's own order is kept where it gives no dates (Claude lists the newest first)
+    let mut models: Vec<(bool, i64, usize, String)> = list
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            let id = m["id"].as_str()?.to_string();
+            let created = m["created"].as_i64().or_else(|| m["created_at"].as_i64()).unwrap_or(0);
+            (!skip.is_match(&id) && crate::config::valid_model_name(&id)).then_some((!id.ends_with(":free"), -created, i, id))
+        })
+        .collect();
+    models.sort();
+    Ok(models.into_iter().map(|(_, _, _, id)| id).collect())
 }
 
 fn timeout_for(deliberate: bool, simple: bool) -> Duration {
@@ -549,25 +698,42 @@ fn gemini_once(cfg: &Config, r: &Request, think: bool, on_chunk: &dyn Fn(&str), 
     Ok(out)
 }
 
-/// `cap`: a smaller output limit, used after Groq refused the usual one for its per-minute token limit.
-fn groq_once(cfg: &Config, r: &Request, cap: Option<u32>, think: bool, on_chunk: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<String, String> {
-    if cfg.groq_key.is_empty() {
-        return Err(crate::i18n::tr("API-ключ Groq не задан. Открой настройки."));
+/// Groq or an own service: they all speak the OpenAI chat format.
+/// `cap`: a smaller output limit, used after the service refused the usual one for its token limit.
+fn chat_once(cfg: &Config, p: Provider, r: &Request, cap: Option<u32>, think: bool, on_chunk: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<String, String> {
+    let name = cfg.name_of(p);
+    let (base, model) = match p {
+        Provider::Groq => (origin("NORTEX_GROQ_ORIGIN", GROQ_ORIGIN), GROQ_MODEL.to_string()),
+        _ => (cfg.custom_url.trim().trim_end_matches('/').to_string(), cfg.custom_model.trim().to_string()),
+    };
+    let key = cfg.key_of(p).trim().to_string();
+    if key.is_empty() {
+        return Err(if p == Provider::Groq {
+            crate::i18n::tr("API-ключ Groq не задан. Открой настройки.")
+        } else {
+            crate::i18n::trf("API-ключ {name} не задан. Открой настройки.", &[("name", &name)])
+        });
     }
-    if r.images.len() > 3 {
+    if base.is_empty() || model.is_empty() {
+        return Err(crate::i18n::tr("У своей нейросети не указан адрес или модель. Открой настройки."));
+    }
+    let groq = p == Provider::Groq;
+    if groq && r.images.len() > 3 {
         return Err(crate::i18n::tr("Groq принимает не более трёх изображений за запрос."));
     }
     let detailed = wants_detail(cfg, r);
     let simple = cfg.overlay_mode && !detailed;
     let deliberate = detailed;
     let another = !r.rejected.is_empty();
-    let question = format!("{}\n\n{}", system_prompt(cfg, simple), image_question(r));
+    let system = system_prompt(cfg, simple);
+    // Qwen in Groq follows the rules better when they come with the question itself
+    let question = if groq { format!("{system}\n\n{}", image_question(r)) } else { image_question(r) };
 
-    let mut messages: Vec<Value> = r
-        .history
-        .iter()
-        .map(|t| json!({ "role": if t.model { "assistant" } else { "user" }, "content": t.text }))
-        .collect();
+    let mut messages: Vec<Value> = Vec::new();
+    if !groq {
+        messages.push(json!({ "role": "system", "content": system }));
+    }
+    messages.extend(r.history.iter().map(|t| json!({ "role": if t.model { "assistant" } else { "user" }, "content": t.text })));
     let content = if r.images.is_empty() {
         json!(question)
     } else {
@@ -580,23 +746,29 @@ fn groq_once(cfg: &Config, r: &Request, cap: Option<u32>, think: bool, on_chunk:
         messages.push(json!({ "role": "assistant", "content": prev }));
         messages.push(json!({ "role": "user", "content": REJECT_NOTE }));
     }
-    let mut body = json!({
-        "model": GROQ_MODEL,
-        "messages": messages,
-        "stream": true,
-        "max_completion_tokens": cap.unwrap_or(if simple { 512 } else if deliberate { 4096 } else { 2048 }),
-        "temperature": if deliberate || another { 1.0 } else { 0.7 },
-        "top_p": if deliberate { 0.95 } else { 0.80 },
-        "reasoning_effort": if deliberate && think { "high" } else { "none" },
-        "reasoning_format": "hidden",
-    });
-    if !deliberate && !another {
-        body["presence_penalty"] = json!(1.5);
+    let size = cap.unwrap_or(if simple { 512 } else if deliberate { 4096 } else { 2048 });
+    let mut body = json!({ "model": model, "messages": messages, "stream": true });
+    match p {
+        Provider::Groq => {
+            body["max_completion_tokens"] = json!(size);
+            body["temperature"] = json!(if deliberate || another { 1.0 } else { 0.7 });
+            body["top_p"] = json!(if deliberate { 0.95 } else { 0.80 });
+            body["reasoning_effort"] = json!(if deliberate && think { "high" } else { "none" });
+            body["reasoning_format"] = json!("hidden");
+            if !deliberate && !another {
+                body["presence_penalty"] = json!(1.5);
+            }
+        }
+        // an unknown service gets only what every one of them accepts; Claude needs a size
+        _ => {
+            if cap.is_some() || base.contains("anthropic.com") {
+                body["max_tokens"] = json!(size);
+            }
+        }
     }
 
-    let resp = ureq::post(&format!("{}/chat/completions", origin("NORTEX_GROQ_ORIGIN", GROQ_ORIGIN)))
+    let resp = authorized(ureq::post(&format!("{base}/chat/completions")), &base, &key)
         .set("content-type", "application/json")
-        .set("authorization", &format!("Bearer {}", cfg.groq_key))
         .timeout(timeout_for(deliberate, simple))
         .send_string(&body.to_string())
         .map_err(transport_error)?;
@@ -608,27 +780,31 @@ fn groq_once(cfg: &Config, r: &Request, cap: Option<u32>, think: bool, on_chunk:
         }
         let Ok(j) = serde_json::from_str::<Value>(data) else { return Ok(()) };
         if let Some(err) = j.get("error") {
-            return Err(err["message"].as_str().map(str::to_string).unwrap_or_else(|| crate::i18n::tr("Ошибка потока Groq")));
+            return Err(err["message"].as_str().or_else(|| err.as_str()).map(str::to_string).unwrap_or_else(|| crate::i18n::trf("Ошибка потока {name}", &[("name", &name)])));
         }
         let choice = &j["choices"][0];
         if let Some(f) = choice["finish_reason"].as_str() {
             finish = f.to_string();
         }
-        if let Some(c) = choice["delta"]["content"].as_str() {
-            if !c.is_empty() {
-                answer.push_str(c);
-                on_chunk(&answer);
-            }
+        // usually a string; some models send a list of parts (text, thinking...)
+        let delta = &choice["delta"]["content"];
+        let piece: String = match delta.as_array() {
+            Some(parts) => parts.iter().filter(|x| x["type"].as_str().unwrap_or("text") == "text").filter_map(|x| x["text"].as_str()).collect(),
+            None => delta.as_str().unwrap_or("").to_string(),
+        };
+        if !piece.is_empty() {
+            answer.push_str(&piece);
+            on_chunk(&answer);
         }
         Ok(())
     })?;
     let mut answer = answer.trim().to_string();
-    if answer.is_empty() && deliberate && think {
+    if answer.is_empty() && groq && deliberate && think {
         // hidden thinking ate the whole size ("length"), or the model stopped after thinking only
         return Err(THOUGHT_TOO_LONG.to_string());
     }
     if answer.is_empty() {
-        return Err(crate::i18n::tr("Groq вернул пустой ответ."));
+        return Err(if groq { crate::i18n::tr("Groq вернул пустой ответ.") } else { crate::i18n::trf("Пустой ответ от {name}.", &[("name", &name)]) });
     }
     if finish == "length" {
         answer.push_str(" …");
@@ -638,12 +814,48 @@ fn groq_once(cfg: &Config, r: &Request, cap: Option<u32>, think: bool, on_chunk:
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn groq_wait() {
-        assert_eq!(super::retry_after("Rate limit reached ... Please try again in 7.66s. Need more tokens?"), Some(7.66));
-        assert_eq!(super::retry_after("Please try again in 1m2.5s."), Some(62.5));
-        assert_eq!(super::retry_after("429"), None);
-        assert!(super::groq_should_hand_over("Rate limit reached for model"));
-        assert!(!super::groq_should_hand_over("invalid api key"));
+        assert_eq!(retry_after("Rate limit reached ... Please try again in 7.66s. Need more tokens?"), Some(7.66));
+        assert_eq!(retry_after("Please try again in 1m2.5s."), Some(62.5));
+        assert_eq!(retry_after("429"), None);
+        assert!(limit_like("Rate limit reached for model"));
+        assert!(!limit_like("invalid api key"));
+    }
+
+    #[test]
+    fn reasons() {
+        assert_eq!(fallback_reason("Requests rate limit exceeded [429]"), Fallback::Limit);
+        assert_eq!(fallback_reason("Service unavailable [503]"), Fallback::Busy);
+        assert_eq!(fallback_reason("timeout"), Fallback::Slow);
+        assert_eq!(fallback_reason("Groq принимает не более трёх изображений за запрос."), Fallback::Images);
+        assert_eq!(fallback_reason("Unauthorized [401]"), Fallback::Error);
+    }
+
+    #[test]
+    fn keys() {
+        assert_eq!(detect_key("gsk_abcdefghijklmnop"), KeyKind::Builtin(Provider::Groq));
+        assert_eq!(detect_key("AIzaSyD-abcdefghijklmnop"), KeyKind::Builtin(Provider::Gemini));
+        assert_eq!(detect_key("Ab3dEf6hIj9lMn2pQr5tUv8xYz1bCd4f"), KeyKind::Service("Mistral", "https://api.mistral.ai/v1"));
+        assert_eq!(detect_key("sk-or-v1-0123456789abcdef"), KeyKind::Service("OpenRouter", "https://openrouter.ai/api/v1"));
+        assert_eq!(detect_key("sk-ant-api03-xyz"), KeyKind::Service("Claude", "https://api.anthropic.com/v1"));
+        assert_eq!(detect_key("sk-0123456789abcdef0123456789abcdef"), KeyKind::Service("DeepSeek", "https://api.deepseek.com/v1"));
+        assert_eq!(detect_key("sk-proj-ABCdef_123"), KeyKind::Service("OpenAI", "https://api.openai.com/v1"));
+        assert_eq!(detect_key("csk-12345678901234"), KeyKind::Service("Cerebras", "https://api.cerebras.ai/v1"));
+        assert_eq!(detect_key("what-is-this-123456"), KeyKind::Unknown);
+        assert_eq!(name_for_url("https://openrouter.ai/api/v1"), "OpenRouter");
+        assert_eq!(name_for_url("http://localhost:11434/v1"), "Ollama");
+        assert_eq!(name_for_url("https://api.together.xyz/v1/"), "Together");
+        assert_eq!(name_for_url("https://api.fireworks.ai/inference/v1"), "fireworks.ai");
+    }
+
+    #[test]
+    fn other_errors() {
+        assert_eq!(explain_other("Mistral", "Requests rate limit exceeded [429]"), "Лимит Mistral. Подожди немного и повтори.");
+        assert_eq!(explain_other("OpenAI", "Incorrect API key provided [401]"), "Неверный или заблокированный API-ключ OpenAI.");
+        assert_eq!(explain_other("Mistral", "You need a subscription to access this API. [402]"), "Mistral: на аккаунте нет тарифа или кончились деньги.");
+        assert_eq!(fallback_reason("You need a subscription to access this API. [402]"), Fallback::Error);
     }
 }

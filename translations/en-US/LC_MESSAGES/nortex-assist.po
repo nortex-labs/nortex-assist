@@ -417,3 +417,26 @@ msgstr "Steps 1, 2, 3…"
 
 msgid "повтор запроса"
 msgstr "repeat the request"
+
+
+
+msgid "Своя"
+msgstr "Own"
+
+msgid "Любой ключ"
+msgstr "Any key"
+
+msgid "Ключ любой нейросети: OpenAI, Claude, OpenRouter, DeepSeek…\nПрограмма сама узнает сервис по ключу"
+msgstr "A key of any AI: OpenAI, Claude, OpenRouter, DeepSeek…\nThe app recognizes the service by the key"
+
+msgid "Адрес"
+msgstr "Address"
+
+msgid "Имя модели"
+msgstr "Model name"
+
+msgid "Запасная нейросеть"
+msgstr "Spare AI"
+
+msgid "Если выбранная нейросеть упёрлась в лимит, перегружена или выдала ошибку,\nтот же вопрос сразу уйдёт в следующую, к которой есть ключ.\nПорядок: Groq → Gemini → своя"
+msgstr "If the chosen AI hit its limit, is overloaded or gave an error,\nthe same question goes straight to the next one that has a key.\nOrder: Groq → Gemini → own"

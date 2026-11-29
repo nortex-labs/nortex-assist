@@ -17,7 +17,7 @@ mod voice;
 #[cfg(debug_assertions)]
 mod demo;
 
-use config::{Config, Hotkeys, QuickAction, Rect, ACCENTS, HK_ASK, HK_CHAT, HK_NOTE, HK_RETRY, HK_SHOT, HK_SMART, HK_VOICE, SHOT_MODES};
+use config::{Config, Hotkeys, Provider, QuickAction, Rect, ACCENTS, HK_ASK, HK_CHAT, HK_NOTE, HK_RETRY, HK_SHOT, HK_SMART, HK_VOICE, SHOT_MODES};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use history::History;
@@ -59,7 +59,7 @@ const SLOT_ESCAPE: usize = 98;
 
 // A saved model that is not in this list shows up as "own model" with its id filled in.
 const GEMINI_IDS: [&str; 4] = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.1-pro-preview", "gemini-2.5-flash"];
-const CUSTOM_MODEL_INDEX: i32 = GEMINI_IDS.len() as i32;
+const GEMINI_LABELS: [&str; 4] = ["Gemini 3.5 Flash-Lite · быстрая", "Gemini 3.8 Flash · умнее", "Gemini 3.1 Pro · самая умная", "Gemini 2.5 Flash · запасная"];
 
 /// One question and its answer in the dialog on screen.
 #[derive(Default)]
@@ -75,7 +75,7 @@ struct Answer {
     shots: usize,
     /// small grey line under the answer ("Gemini answered ...")
     note: String,
-    /// a button under an error: "gemini-key", "mic", "settings"
+    /// a button under an error: "other-key", "mic", "settings"
     action: String,
     open: bool,
     waiting: bool,
@@ -214,6 +214,8 @@ struct App {
     key_edit_gen: u64,
     /// keys that passed the check this session (failures are not remembered: the network may be back)
     key_checks: HashMap<String, bool>,
+    /// the models of the own service, from its last check
+    custom_models: Vec<String>,
     /// the settings wait for a new key combination: the hotkeys are switched off meanwhile
     capturing: bool,
     /// a problem with the combination just pressed, shown under that key's row
@@ -860,7 +862,7 @@ impl App {
                 .collect()
         };
         let action_text = match t.action.as_str() {
-            "gemini-key" => i18n::tr("Добавить ключ Gemini"),
+            "other-key" => i18n::tr("Добавить нейросеть"),
             "mic" => i18n::tr("Открыть настройки микрофона"),
             "settings" => i18n::tr("Открыть настройки"),
             _ => String::new(),
@@ -1194,9 +1196,9 @@ impl App {
         self.ui().set_thumbs(ModelRc::new(VecModel::from(items)));
     }
 
-    /// How many pictures one question may carry: Groq takes three, Gemini four.
+    /// How many pictures one question may carry: Groq takes three, the others four.
     fn max_shots(&self) -> usize {
-        if self.cfg.is_groq() { 3 } else { MAX_SHOTS }
+        if self.cfg.provider() == Provider::Groq { 3 } else { MAX_SHOTS }
     }
 
     fn take_pending(&mut self) -> Vec<String> {
@@ -1416,16 +1418,26 @@ impl App {
                 t.text = reply.text;
                 t.is_error = false;
                 t.note = match reply.fallback {
-                    Some(llm::Fallback::Limit) => i18n::tr("Ответила Gemini — у Groq кончился лимит"),
-                    Some(llm::Fallback::Busy) => i18n::tr("Ответила Gemini — Groq сейчас перегружен"),
-                    Some(llm::Fallback::Images) => i18n::tr("Ответила Gemini — Groq берёт не больше трёх снимков"),
+                    Some(h) => {
+                        let names = [("by", h.by.as_str()), ("from", h.from.as_str())];
+                        i18n::trf(
+                            match h.why {
+                                llm::Fallback::Limit => "Ответила {by} — у {from} кончился лимит",
+                                llm::Fallback::Busy => "Ответила {by} — {from} сейчас перегружена",
+                                llm::Fallback::Images => "Ответила {by} — {from} берёт не больше трёх снимков",
+                                llm::Fallback::Slow => "Ответила {by} — {from} не ответила вовремя",
+                                llm::Fallback::Error => "Ответила {by} — у {from} ошибка",
+                            },
+                            &names,
+                        )
+                    }
                     None => String::new(),
                 };
                 t.action.clear();
             }
             Err(e) => {
-                let (e, action) = match e.strip_suffix(llm::NEED_GEMINI_KEY) {
-                    Some(rest) => (rest.to_string(), "gemini-key"),
+                let (e, action) = match e.strip_suffix(llm::NEED_OTHER_KEY) {
+                    Some(rest) => (rest.to_string(), "other-key"),
                     None if e.contains("API-ключ") || e.contains("API key") => (e.clone(), "settings"),
                     None => (e.clone(), ""),
                 };
@@ -2217,7 +2229,7 @@ impl App {
 
     fn turn_action(&mut self, action: &str) {
         match action {
-            "gemini-key" => self.open_settings(),
+            "other-key" => self.open_settings(),
             "mic" => native::open_url("ms-settings:privacy-microphone"),
             _ => self.open_settings(),
         }
@@ -2303,31 +2315,39 @@ impl App {
         self.apply_rect(clamp_rect(Rect { x, y, w, h }, wa));
     }
 
-    fn fill_settings(&mut self) {
+    /// The "Модель" row in "Расширенные": Gemini's list (Groq has one model, an own service
+    /// chooses its model under the key).
+    fn fill_models(&mut self) {
         let ui = self.ui();
-        ui.set_advanced(self.cfg.advanced);
-        ui.set_provider_index(if self.cfg.is_groq() { 1 } else { 0 });
-        let model = if self.cfg.model.trim().is_empty() { GEMINI_IDS[0] } else { self.cfg.model.trim() };
-        let models: Vec<String> = ["Gemini 3.5 Flash-Lite · быстрая", "Gemini 3.8 Flash · умнее", "Gemini 3.1 Pro · самая умная", "Gemini 2.5 Flash · запасная", "Своя модель…"]
-            .iter()
-            .map(|s| i18n::tr(s))
-            .collect();
+        let (labels, ids) = (&GEMINI_LABELS, &GEMINI_IDS);
+        let current = if self.cfg.model.trim().is_empty() { GEMINI_IDS[0].to_string() } else { self.cfg.model.trim().to_string() };
+        let mut models: Vec<String> = labels.iter().map(|s| i18n::tr(s)).collect();
+        models.push(i18n::tr("Своя модель…"));
         // the closed field shows just the name, the open list says what each one is for
         let short: Vec<SharedString> = models.iter().map(|m| m.split(" · ").next().unwrap_or(m).into()).collect();
-        ui.set_gemini_models(ModelRc::new(VecModel::from(models.iter().map(SharedString::from).collect::<Vec<_>>())));
-        ui.set_gemini_models_short(ModelRc::new(VecModel::from(short)));
-        match GEMINI_IDS.iter().position(|m| *m == model) {
+        ui.set_models(ModelRc::new(VecModel::from(models.iter().map(SharedString::from).collect::<Vec<_>>())));
+        ui.set_models_short(ModelRc::new(VecModel::from(short)));
+        match ids.iter().position(|m| *m == current) {
             Some(i) => {
                 ui.set_model_index(i as i32);
                 ui.set_model_custom("".into());
             }
             None => {
-                ui.set_model_index(CUSTOM_MODEL_INDEX);
-                ui.set_model_custom(model.into());
+                ui.set_model_index(ids.len() as i32);
+                ui.set_model_custom(current.into());
             }
         }
+        ui.set_model_placeholder(i18n::tr("Например: gemini-3.8-flash").into());
+    }
+
+    fn fill_settings(&mut self) {
+        let ui = self.ui();
+        ui.set_advanced(self.cfg.advanced);
+        ui.set_provider_index(self.cfg.provider().index());
+        self.fill_models();
         ui.set_api_key("".into());
         self.update_key_ui();
+        self.refresh_switch();
         ui.set_smart_offer(self.cfg.smart_offer == "pending");
         ui.set_smart_explain(self.smart_explain);
         ui.set_smart_keys(self.cfg.smart_keys());
@@ -2375,20 +2395,28 @@ impl App {
 
     fn update_key_ui(&mut self) {
         let ui = self.ui();
-        let groq = self.cfg.is_groq();
-        let saved = if groq { &self.cfg.groq_key } else { &self.cfg.gemini_key };
+        let p = self.cfg.provider();
+        let saved = self.cfg.key_of(p).to_string();
         let placeholder = if !saved.is_empty() {
             i18n::tr("•••••••• ключ сохранён")
-        } else if groq {
-            i18n::tr("Вставь ключ Groq")
         } else {
-            i18n::tr("Вставь ключ из Google AI Studio")
+            i18n::tr(match p {
+                Provider::Groq => "Вставь ключ Groq",
+                Provider::Custom => "Вставь ключ любой нейросети",
+                Provider::Gemini => "Вставь ключ из Google AI Studio",
+            })
         };
         ui.set_api_key_placeholder(placeholder.into());
+        ui.set_key_link_visible(p != Provider::Custom);
+        ui.set_custom_name(self.cfg.custom_name.trim().into());
+        if p == Provider::Custom {
+            ui.set_custom_url(self.cfg.custom_url.clone().into());
+            self.fill_custom_models();
+        }
         match self.key_checks.get(saved.as_str()) {
             Some(true) if !saved.is_empty() => {
                 ui.set_key_state(2);
-                ui.set_key_state_text(i18n::tr("Ключ работает").into());
+                ui.set_key_state_text(self.key_ok_text(p).into());
             }
             _ => {
                 ui.set_key_state(0);
@@ -2397,20 +2425,34 @@ impl App {
         }
     }
 
+    fn key_ok_text(&self, p: Provider) -> String {
+        if p == Provider::Custom && !self.cfg.custom_name.trim().is_empty() {
+            i18n::trf("{name} · ключ работает", &[("name", self.cfg.custom_name.trim())])
+        } else {
+            i18n::tr("Ключ работает")
+        }
+    }
+
     fn provider_picked(&mut self, i: usize) {
-        let groq = i == 1;
-        if self.cfg.is_groq() == groq {
+        let p = config::Provider::from_index(i);
+        if self.cfg.provider() == p {
             return;
         }
         self.key_done();
-        self.cfg.provider = if groq { "groq" } else { "gemini" }.into();
+        self.choose_provider(p);
+    }
+
+    fn choose_provider(&mut self, p: Provider) {
+        self.cfg.provider = p.id().into();
         self.save_now();
         let ui = self.ui();
-        ui.set_provider_index(i as i32);
+        ui.set_provider_index(p.index());
         ui.set_api_key("".into());
         self.key_check_id += 1;
+        self.fill_models();
         self.update_key_ui();
         self.check_saved_key();
+        self.refresh_switch();
         ui.set_has_key(self.cfg.has_key());
     }
 
@@ -2433,9 +2475,8 @@ impl App {
         if typed.is_empty() {
             return;
         }
-        let groq = self.cfg.is_groq();
-        let saved = if groq { &self.cfg.groq_key } else { &self.cfg.gemini_key };
-        if *saved == typed {
+        let p = self.cfg.provider();
+        if self.cfg.key_of(p) == typed {
             return;
         }
         if !config::key_looks_valid(&typed) {
@@ -2443,35 +2484,148 @@ impl App {
             ui.set_key_state_text(i18n::tr("Это не похоже на ключ: он одним словом, без пробелов.").into());
             return;
         }
-        if groq {
-            self.cfg.groq_key = typed.clone();
-        } else {
-            self.cfg.gemini_key = typed.clone();
+        if p == Provider::Custom {
+            return self.custom_key_typed(typed);
         }
+        self.cfg.set_key_of(p, typed.clone());
         self.save_now();
         ui.set_has_key(self.cfg.has_key());
-        self.run_key_check(groq, typed);
+        self.refresh_switch();
+        self.run_key_check(p, typed);
+    }
+
+    /// A key pasted into "Своя": the service is guessed by the look of the key. A key of a
+    /// built-in service goes to that service, a known one fills in the address.
+    fn custom_key_typed(&mut self, typed: String) {
+        let ui = self.ui();
+        match llm::detect_key(&typed) {
+            llm::KeyKind::Builtin(b) => {
+                self.cfg.set_key_of(b, typed);
+                self.key_edit_gen += 1;
+                self.choose_provider(b);
+                ui.set_settings_note(i18n::trf("Это ключ {name} — сохранил его туда", &[("name", &self.cfg.name_of(b))]).into());
+                return;
+            }
+            llm::KeyKind::Service(name, url) => {
+                self.cfg.custom_url = url.to_string();
+                self.cfg.custom_name = name.to_string();
+                self.cfg.custom_model.clear();
+            }
+            llm::KeyKind::Unknown => {
+                if self.cfg.custom_url.trim().is_empty() {
+                    self.cfg.custom_name.clear();
+                }
+            }
+        }
+        self.cfg.custom_key = typed;
+        self.custom_models.clear();
+        self.save_now();
+        ui.set_settings_note("".into());
+        ui.set_has_key(self.cfg.has_key());
+        self.update_key_ui();
+        if self.cfg.custom_url.trim().is_empty() {
+            ui.set_key_state(3);
+            ui.set_key_state_text(i18n::tr("Не узнал ключ — впиши адрес сервиса ниже").into());
+        } else {
+            self.run_custom_check();
+        }
+        self.refresh_switch();
+    }
+
+    fn custom_url_done(&mut self) {
+        let ui = self.ui();
+        let typed = ui.get_custom_url().trim().to_string();
+        if typed.is_empty() {
+            return;
+        }
+        let Some(url) = config::normalize_url(&typed) else {
+            ui.set_key_state(3);
+            ui.set_key_state_text(i18n::tr("Адрес должен начинаться с https://").into());
+            return;
+        };
+        ui.set_custom_url(url.clone().into());
+        if url == self.cfg.custom_url {
+            return;
+        }
+        self.cfg.custom_name = llm::name_for_url(&url);
+        self.cfg.custom_url = url;
+        self.custom_models.clear();
+        self.save_now();
+        ui.set_custom_name(self.cfg.custom_name.clone().into());
+        self.refresh_switch();
+        self.run_custom_check();
+    }
+
+    /// The model list of an own service: the first ten it offers, the chosen one and "Другая…".
+    fn fill_custom_models(&self) {
+        let ui = self.ui();
+        let current = self.cfg.custom_model.trim().to_string();
+        let mut shown: Vec<String> = self.custom_models.iter().take(10).cloned().collect();
+        if !current.is_empty() && !shown.contains(&current) && self.custom_models.contains(&current) {
+            shown.insert(0, current.clone());
+        }
+        let index = shown.iter().position(|m| *m == current);
+        let mut items: Vec<SharedString> = shown.iter().map(SharedString::from).collect();
+        items.push(i18n::tr("Другая…").into());
+        ui.set_custom_model_index(index.unwrap_or(items.len() - 1) as i32);
+        ui.set_custom_model_text(if index.is_some() { "".into() } else { current.into() });
+        ui.set_custom_models(ModelRc::new(VecModel::from(items)));
+    }
+
+    fn custom_model_picked(&mut self) {
+        let ui = self.ui();
+        let list = ui.get_custom_models();
+        let i = ui.get_custom_model_index();
+        let model = if i >= 0 && (i as usize) + 1 < list.row_count() {
+            list.row_data(i as usize).map(|s| s.to_string()).unwrap_or_default()
+        } else {
+            ui.get_custom_model_text().trim().to_string()
+        };
+        if model.is_empty() || model == self.cfg.custom_model {
+            return;
+        }
+        if !config::valid_model_name(&model) {
+            ui.set_settings_note(i18n::tr("Недопустимое имя модели").into());
+            return;
+        }
+        ui.set_settings_note("".into());
+        self.cfg.custom_model = model;
+        self.save_now();
+        self.refresh_switch();
     }
 
     /// The saved key of the chosen service is checked once per session when the settings open.
     fn check_saved_key(&mut self) {
-        let groq = self.cfg.is_groq();
-        let key = if groq { self.cfg.groq_key.clone() } else { self.cfg.gemini_key.clone() };
-        if key.is_empty() || self.key_checks.contains_key(&key) {
+        let p = self.cfg.provider();
+        let key = self.cfg.key_of(p).to_string();
+        if key.is_empty() {
             return;
         }
-        self.run_key_check(groq, key);
+        if p == Provider::Custom {
+            // the list of its models is needed every time the settings open
+            if !self.cfg.custom_url.trim().is_empty() && (self.custom_models.is_empty() || !self.key_checks.contains_key(&key)) {
+                self.run_custom_check();
+            }
+            return;
+        }
+        if self.key_checks.contains_key(&key) {
+            return;
+        }
+        self.run_key_check(p, key);
     }
 
-    fn run_key_check(&mut self, groq: bool, key: String) {
+    fn run_key_check(&mut self, p: Provider, key: String) {
         let ui = self.ui();
         self.key_check_id += 1;
         let id = self.key_check_id;
         ui.set_key_state(1);
         ui.set_key_state_text(i18n::tr("Проверяю ключ…").into());
-        let model = if groq { String::new() } else { self.cfg.model.clone() };
+        let model = match p {
+            Provider::Gemini => self.cfg.model.clone(),
+            _ => String::new(),
+        };
         std::thread::spawn(move || {
-            let res = llm::check_key(groq, &key, &model);
+            let res = llm::check_key(p, &key, &model);
             let _ = slint::invoke_from_event_loop(move || {
                 with_app(|a| {
                     let (ok, text) = match res {
@@ -2492,12 +2646,78 @@ impl App {
         });
     }
 
+    /// An own service: the key is checked by asking for its models, which then fill the list.
+    fn run_custom_check(&mut self) {
+        let (url, key) = (self.cfg.custom_url.trim().to_string(), self.cfg.custom_key.trim().to_string());
+        if url.is_empty() || key.is_empty() {
+            return;
+        }
+        let ui = self.ui();
+        self.key_check_id += 1;
+        let id = self.key_check_id;
+        ui.set_key_state(1);
+        ui.set_key_state_text(i18n::tr("Проверяю ключ…").into());
+        std::thread::spawn(move || {
+            let res = llm::custom_models(&url, &key);
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|a| {
+                    // the answer for an address or key that has been changed since is of no use
+                    if a.cfg.custom_url.trim() != url || a.cfg.custom_key.trim() != key {
+                        return;
+                    }
+                    let res = res.map(|list| {
+                        a.key_checks.insert(key.clone(), true);
+                        if a.cfg.custom_model.trim().is_empty() {
+                            if let Some(first) = list.first() {
+                                a.cfg.custom_model = first.clone();
+                                a.save_now();
+                            }
+                        }
+                        a.custom_models = list;
+                    });
+                    a.refresh_switch();
+                    if a.key_check_id != id || a.cfg.provider() != Provider::Custom {
+                        return;
+                    }
+                    a.fill_custom_models();
+                    let ui = a.ui();
+                    match res {
+                        Ok(()) => {
+                            ui.set_key_state(2);
+                            ui.set_key_state_text(a.key_ok_text(Provider::Custom).into());
+                        }
+                        Err(e) => {
+                            ui.set_key_state(3);
+                            ui.set_key_state_text(e.into());
+                        }
+                    }
+                })
+            });
+        });
+    }
+
+    /// "Запасная нейросеть": on or off, and which services the question would go to.
+    fn refresh_switch(&self) {
+        let ui = self.ui();
+        let mut on = self.cfg.clone();
+        on.auto_switch = Some(true);
+        let names: Vec<String> = on.spares().into_iter().map(|p| self.cfg.name_of(p)).collect();
+        let sub = if names.is_empty() { i18n::tr("нужен ключ ещё одной") } else { format!("→ {}", names.join(", ")) };
+        ui.set_auto_switch(self.cfg.auto_switch());
+        ui.set_switch_sub(sub.into());
+    }
+
+    fn auto_switch_changed(&mut self) {
+        self.cfg.auto_switch = Some(self.ui().get_auto_switch());
+        self.save_now();
+        self.refresh_switch();
+    }
+
     fn model_picked(&mut self) {
         let ui = self.ui();
-        let model = match ui.get_model_index() {
-            CUSTOM_MODEL_INDEX => ui.get_model_custom().trim().to_string(),
-            i => GEMINI_IDS.get(i as usize).copied().unwrap_or(GEMINI_IDS[0]).to_string(),
-        };
+        let ids: &[&str] = &GEMINI_IDS;
+        let i = ui.get_model_index();
+        let model = if i < 0 || i as usize >= ids.len() { ui.get_model_custom().trim().to_string() } else { ids[i as usize].to_string() };
         if model.is_empty() {
             return;
         }
@@ -2506,7 +2726,7 @@ impl App {
             return;
         }
         ui.set_settings_note("".into());
-        let stored = if model == GEMINI_IDS[0] { String::new() } else { model };
+        let stored = if model == ids[0] { String::new() } else { model };
         if self.cfg.model != stored {
             self.cfg.model = stored;
             self.save_now();
@@ -3115,6 +3335,7 @@ fn main() {
         key_check_id: 0,
         key_edit_gen: 0,
         key_checks: HashMap::new(),
+        custom_models: Vec::new(),
         capturing: false,
         key_note: None,
         smart_explain: false,
@@ -3173,9 +3394,17 @@ fn main() {
     ui.on_key_edited(|_| with_app(|a| a.key_edited()));
     ui.on_key_done(|| with_app(|a| a.key_done()));
     ui.on_open_key_link(|| {
-        with_app(|a| native::open_url(if a.cfg.is_groq() { "https://console.groq.com/keys" } else { "https://aistudio.google.com/app/apikey" }))
+        with_app(|a| {
+            native::open_url(match a.cfg.provider() {
+                Provider::Groq => "https://console.groq.com/keys",
+                _ => "https://aistudio.google.com/app/apikey",
+            })
+        })
     });
     ui.on_model_picked(|| with_app(|a| a.model_picked()));
+    ui.on_custom_url_done(|| with_app(|a| a.custom_url_done()));
+    ui.on_custom_model_picked(|| with_app(|a| a.custom_model_picked()));
+    ui.on_auto_switch_changed(|| with_app(|a| a.auto_switch_changed()));
     ui.on_key_mode_picked(|smart| with_app(|a| a.set_key_mode(smart)));
     ui.on_offer_try(|| with_app(|a| a.offer_try()));
     ui.on_offer_later(|| with_app(|a| a.offer_later()));

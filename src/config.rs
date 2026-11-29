@@ -168,11 +168,101 @@ pub struct Config {
     pub text_scale: Option<u32>,
     /// Interface language: "en" for English, anything else is Russian.
     pub lang: String,
+    /// "Своя нейросеть": any OpenAI-compatible service.
+    pub custom_key: String,
+    /// Its address up to /v1 ("https://api.openai.com/v1").
+    pub custom_url: String,
+    pub custom_model: String,
+    /// What the service turned out to be ("OpenAI", "Claude"...), shown on its card.
+    pub custom_name: String,
+    /// The question goes to another service when the chosen one cannot answer; None = on.
+    pub auto_switch: Option<bool>,
+}
+
+/// A service a question can be sent to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    Gemini,
+    Groq,
+    Custom,
+}
+
+/// The order of the spare services when the chosen one cannot answer.
+pub const SWITCH_ORDER: [Provider; 3] = [Provider::Groq, Provider::Gemini, Provider::Custom];
+
+impl Provider {
+    pub fn id(self) -> &'static str {
+        match self {
+            Provider::Gemini => "gemini",
+            Provider::Groq => "groq",
+            Provider::Custom => "custom",
+        }
+    }
+    pub fn from_id(s: &str) -> Provider {
+        match s {
+            "groq" => Provider::Groq,
+            "custom" => Provider::Custom,
+            _ => Provider::Gemini,
+        }
+    }
+    /// Index of its card in the settings.
+    pub fn index(self) -> i32 {
+        match self {
+            Provider::Gemini => 0,
+            Provider::Groq => 1,
+            Provider::Custom => 2,
+        }
+    }
+    pub fn from_index(i: usize) -> Provider {
+        match i {
+            1 => Provider::Groq,
+            2 => Provider::Custom,
+            _ => Provider::Gemini,
+        }
+    }
 }
 
 impl Config {
-    pub fn is_groq(&self) -> bool {
-        self.provider == "groq"
+    pub fn provider(&self) -> Provider {
+        Provider::from_id(&self.provider)
+    }
+    pub fn key_of(&self, p: Provider) -> &str {
+        match p {
+            Provider::Gemini => &self.gemini_key,
+            Provider::Groq => &self.groq_key,
+            Provider::Custom => &self.custom_key,
+        }
+    }
+    pub fn set_key_of(&mut self, p: Provider, k: String) {
+        match p {
+            Provider::Gemini => self.gemini_key = k,
+            Provider::Groq => self.groq_key = k,
+            Provider::Custom => self.custom_key = k,
+        }
+    }
+    /// A key is there (and for an own service also its address and model).
+    pub fn usable(&self, p: Provider) -> bool {
+        !self.key_of(p).trim().is_empty() && (p != Provider::Custom || (!self.custom_url.trim().is_empty() && !self.custom_model.trim().is_empty()))
+    }
+    /// The name shown to the user.
+    pub fn name_of(&self, p: Provider) -> String {
+        match p {
+            Provider::Gemini => "Gemini".into(),
+            Provider::Groq => "Groq".into(),
+            Provider::Custom if !self.custom_name.trim().is_empty() => self.custom_name.trim().to_string(),
+            Provider::Custom => crate::i18n::tr("Своя нейросеть"),
+        }
+    }
+    pub fn auto_switch(&self) -> bool {
+        self.auto_switch != Some(false)
+    }
+    /// The services a question goes to, in order, when the chosen one cannot answer.
+    pub fn spares(&self) -> Vec<Provider> {
+        if !self.auto_switch() {
+            return Vec::new();
+        }
+        let main = self.provider();
+        SWITCH_ORDER.iter().copied().filter(|p| *p != main && self.usable(*p)).collect()
     }
     pub fn hotkeys(&self) -> Hotkeys {
         self.hotkeys.clone().unwrap_or_default()
@@ -237,7 +327,7 @@ impl Config {
     }
 
     pub fn has_key(&self) -> bool {
-        if self.is_groq() { !self.groq_key.is_empty() } else { !self.gemini_key.is_empty() }
+        !self.key_of(self.provider()).is_empty()
     }
 }
 
@@ -290,6 +380,10 @@ pub fn import_real_keys(cfg: &mut Config) {
     cfg.groq_key = real.groq_key;
     cfg.provider = real.provider;
     cfg.model = real.model;
+    cfg.custom_key = real.custom_key;
+    cfg.custom_url = real.custom_url;
+    cfg.custom_model = real.custom_model;
+    cfg.custom_name = real.custom_name;
 }
 
 pub fn data_dir() -> PathBuf {
@@ -371,6 +465,24 @@ pub fn key_looks_valid(k: &str) -> bool {
 
 pub fn valid_gemini_model(m: &str) -> bool {
     Regex::new(r"(?i)^gemini-[a-z0-9.\-]+$").unwrap().is_match(m.trim())
+}
+
+/// A model name of an OpenAI-compatible service: "gpt-5", "anthropic/claude-x:free", "llama3.2:3b".
+pub fn valid_model_name(m: &str) -> bool {
+    Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,199}$").unwrap().is_match(m.trim())
+}
+
+/// The address of an own service, tidied: "https://host/v1" without a trailing slash or
+/// "/chat/completions". None when it is not an http(s) address.
+pub fn normalize_url(u: &str) -> Option<String> {
+    let mut u = u.trim().trim_end_matches('/').to_string();
+    for tail in ["/chat/completions", "/completions", "/models"] {
+        if let Some(s) = u.strip_suffix(tail) {
+            u = s.trim_end_matches('/').to_string();
+        }
+    }
+    let ok = Regex::new(r"(?i)^https?://[A-Za-z0-9.\-\[\]:]+(/[\w.\-~/%]*)?$").unwrap().is_match(&u);
+    ok.then_some(u)
 }
 
 /// "Alt+Q", "Ctrl+Shift+F5", "F8", "Numpad5"...
