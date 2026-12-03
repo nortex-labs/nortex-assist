@@ -2,7 +2,8 @@ import { ScrollView, ListView, TextEdit, Palette } from "std-widgets.slint";
 
 export struct ThumbItem { img: image }
 export struct HistItem { title: string, sub: string }
-// one piece of an answer: kind 0 paragraph, 1 heading, 2 bullet, 3 numbered, 4 quote, 5 code, 6 formula
+// one piece of an answer: kind 0 paragraph, 1 heading, 2 bullet, 3 numbered, 4 quote, 5 code, 6 formula,
+// 7 the answer itself (the first paragraph, highlighted)
 export struct BlockItem { kind: int, text: string, rich: styled-text, label: string }
 export struct FileItem { name: string, info: string, folder: bool }
 // One question and its answer in the dialog. `open` false: folded to one line (older turns).
@@ -20,6 +21,8 @@ export struct FeedItem {
     open: bool,
     preview: string,
     waiting: bool,
+    // what to ask next: buttons under the newest answer
+    next: [string],
 }
 // hint of the empty window: keycaps and what they do
 export struct HintRow { keys: [string], text: string }
@@ -422,6 +425,7 @@ component Segmented inherits Rectangle {
         background: Theme.dark ? #3a3b42 : #ffffff;
         drop-shadow-blur: 3px;
         drop-shadow-color: #00000030;
+        opacity: root.current < 0 ? 0 : 1;
         animate x { duration: 200ms; easing: ease-in-out; }
     }
     for it[i] in root.items: Rectangle {
@@ -820,6 +824,42 @@ component LangToggle inherits Rectangle {
     }
 }
 
+// A suggestion of what to ask next under the answer: "↳ Объясни решение".
+component NextRow inherits Rectangle {
+    in property <string> text;
+    in property <float> scale: 1.0;
+    callback clicked();
+    height: 28px * root.scale;
+    border-radius: 7px;
+    background: ta.pressed ? Theme.line-strong : ta.has-hover ? Theme.hover : transparent;
+    animate background { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    Image {
+        x: 6px;
+        y: (parent.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        source: @image-url("icons/l-arrow.svg");
+        colorize: Theme.accent-text;
+    }
+    Text {
+        x: 26px;
+        width: parent.width - 32px;
+        height: parent.height;
+        text: root.text;
+        color: ta.has-hover ? Theme.fg : Theme.accent-text;
+        font-size: 13px * root.scale;
+        vertical-alignment: center;
+        overflow: TextOverflow.elide;
+    }
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 // One piece of an answer drawn according to its kind.
 component AnswerBlock inherits VerticalLayout {
     in property <BlockItem> b;
@@ -832,6 +872,24 @@ component AnswerBlock inherits VerticalLayout {
         text: root.b.rich;
         default-color: Theme.fg;
         default-font-size: 14px * root.scale;
+    }
+    // the answer itself, highlighted like a marker over the text
+    if root.b.kind == 7: Rectangle {
+        border-radius: 8px;
+        background: Theme.accent.with-alpha(Theme.dark ? 0.2 : 0.14);
+        // an accent bar on the left: not to be mistaken for a formula or code box
+        Rectangle { x: 0; width: 3px; height: parent.height; border-radius: 1.5px; background: Theme.accent; }
+        VerticalLayout {
+            padding-left: 12px;
+            padding-right: 10px;
+            padding-top: 7px;
+            padding-bottom: 7px;
+            StyledText {
+                text: root.b.rich;
+                default-color: Theme.fg;
+                default-font-size: 15px * root.scale;
+            }
+        }
     }
     if root.b.kind == 1: Text {
         text: root.b.text;
@@ -987,6 +1045,112 @@ component RecDot inherits Rectangle {
 
 // Drop-down list in the colours of the app (the standard one marks the choice with Windows' own
 // colour and greys the chosen line out). `short`: what the closed field shows (optional).
+// The mode switch in the title bar: "Повседневный ▾" opens the list of modes.
+component ModeChip inherits Rectangle {
+    in property <int> current;
+    in property <bool> own-saved;
+    in property <string> own-desc;
+    callback picked(int);
+    callback save-own();
+    // only for screenshots of the demo scenes: opens the list
+    in property <bool> demo-open;
+    changed demo-open => { if (self.demo-open) { popup.show(); } }
+    property <[string]> names: [@tr("Повседневный"), @tr("Для тестов"), @tr("Свой")];
+    property <[string]> subs: [@tr("обычные подробные ответы"), @tr("поверх окон, 40 %, коротко"), root.own-saved ? root.own-desc : @tr("нажми — запомню текущий вид")];
+    height: 24px;
+    width: label.preferred-width + 34px;
+    border-radius: 12px;
+    background: cta.pressed ? Theme.line-strong : cta.has-hover ? Theme.hover : root.current == 1 ? Theme.accent-soft : Theme.raised;
+    animate background { duration: 120ms; }
+    accessible-role: combobox;
+    accessible-label: @tr("Режим");
+    accessible-value: label.text;
+    accessible-action-default => { popup.show(); }
+    label := Text {
+        x: 10px;
+        text: root.current >= 0 ? root.names[root.current] : @tr("Свой вид");
+        color: root.current == 1 ? Theme.accent-text : Theme.fg;
+        font-size: 12px;
+        font-weight: 600;
+        vertical-alignment: center;
+        height: parent.height;
+    }
+    Image {
+        x: parent.width - 20px;
+        y: (parent.height - self.height) / 2;
+        source: @image-url("icons/l-chevron-down.svg");
+        width: 12px;
+        height: 12px;
+        colorize: Theme.muted;
+    }
+    cta := TipArea {
+        tip: @tr("Режим: переключить в один клик");
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { popup.show(); }
+    }
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: 250px;
+        Rectangle {
+            background: Theme.surface;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.line-strong;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: #00000050;
+            VerticalLayout {
+                padding: 4px;
+                spacing: 1px;
+                for n[i] in root.names: Rectangle {
+                    height: 40px;
+                    border-radius: 6px;
+                    background: ita.has-hover ? Theme.hover : i == root.current ? Theme.accent-soft : transparent;
+                    if i == root.current: Rectangle {
+                        x: 3px;
+                        y: (parent.height - self.height) / 2;
+                        width: 3px;
+                        height: 16px;
+                        border-radius: 1.5px;
+                        background: Theme.accent;
+                    }
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 8px;
+                        alignment: center;
+                        Text { text: n; color: Theme.fg; font-size: 13px; font-weight: i == root.current ? 600 : 400; overflow: TextOverflow.elide; }
+                        Text { text: root.subs[i]; color: Theme.muted; font-size: 12px; overflow: TextOverflow.elide; }
+                    }
+                    ita := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => { root.picked(i); }
+                    }
+                }
+                Rectangle { height: 1px; background: Theme.line; }
+                Rectangle {
+                    height: 30px;
+                    border-radius: 6px;
+                    background: sva.has-hover ? Theme.hover : transparent;
+                    Text {
+                        x: 12px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        text: root.own-saved ? @tr("Запомнить текущий вид как «Свой»") : @tr("Запомнить текущий вид");
+                        color: Theme.accent-text;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: TextOverflow.elide;
+                    }
+                    sva := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => { root.save-own(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
 component Select inherits Rectangle {
     in property <[string]> model;
     in property <[string]> short;
@@ -1229,40 +1393,6 @@ component ProviderCard inherits Rectangle {
     }
 }
 
-// "Как отвечать": a card with a tiny example of such an answer.
-component StyleCard inherits Rectangle {
-    in property <string> title;
-    in property <string> sample;
-    in property <bool> selected;
-    in property <string> tip;
-    callback clicked();
-    height: 64px;
-    horizontal-stretch: 1;
-    preferred-width: 100px;
-    min-width: 80px;
-    accessible-role: button;
-    accessible-label: root.title;
-    accessible-action-default => { root.clicked(); }
-    border-radius: 10px;
-    background: selected ? Theme.accent-soft : sta.has-hover ? Theme.hover : Theme.surface;
-    border-width: selected ? 1.5px : 1px;
-    border-color: selected ? Theme.accent : Theme.line;
-    animate background, border-color { duration: 150ms; }
-    VerticalLayout {
-        padding: 8px;
-        padding-left: 10px;
-        spacing: 3px;
-        alignment: start;
-        Text { text: root.title; color: Theme.fg; font-size: 12px; font-weight: 600; overflow: TextOverflow.elide; }
-        Text { text: root.sample; color: Theme.muted; font-size: 12px; wrap: TextWrap.word-wrap; overflow: TextOverflow.elide; vertical-stretch: 1; }
-    }
-    sta := TipArea {
-        tip: root.tip;
-        mouse-cursor: MouseCursor.pointer;
-        clicked => { root.clicked(); }
-    }
-}
-
 // "Новое" / "Улучшено" / "Исправлено": quiet labels in one style.
 component NewsTag inherits Rectangle {
     in property <int> tag;
@@ -1451,11 +1581,12 @@ export component MainWindow inherits Window {
     property <bool> empty: root.feed.length == 0 && root.status-text == "" && !root.busy;
     property <bool> fold-prompt: false;
     property <bool> fold-keys: false;
-    property <bool> fold-actions: false;
 
     callback submit(string);
     callback stop();
     callback quick-action(int);
+    callback next-clicked(string);
+    callback translate-answer();
     callback retry();
     callback copy-answer();
     callback toggle-select();
@@ -1475,6 +1606,13 @@ export component MainWindow inherits Window {
     callback clear-history();
     callback toggle-settings();
     callback toggle-pin();
+    // modes: 0 "Повседневный", 1 "Для тестов", 2 "Свой", -1 changed by hand
+    in property <int> mode-index;
+    in property <bool> demo-mode-menu;
+    in property <bool> own-saved;
+    in property <string> own-desc;
+    callback mode-picked(int);
+    callback mode-save-own();
     callback hide-window();
     callback escape-pressed();
     callback drag-start();
@@ -1576,7 +1714,16 @@ export component MainWindow inherits Window {
                             spacing: 8px;
                             alignment: start;
                             Logo { y: (parent.height - self.height) / 2; }
-                            Text { text: root.app-title; color: Theme.fg; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                            if root.width >= 460px: Text { text: root.app-title; color: Theme.fg; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                            ModeChip {
+                                y: (parent.height - self.height) / 2;
+                                current: root.mode-index;
+                                demo-open: root.demo-mode-menu;
+                                own-saved: root.own-saved;
+                                own-desc: root.own-desc;
+                                picked(i) => { root.mode-picked(i); }
+                                save-own => { root.mode-save-own(); }
+                            }
                         }
                         Rectangle { horizontal-stretch: 1; }
                         IconButton {
@@ -1766,22 +1913,18 @@ export component MainWindow inherits Window {
                             alignment: center;
                             Button { text: @tr("Открыть настройки"); primary: true; clicked => { root.toggle-settings(); } }
                         }
-                        if root.has-key: HorizontalLayout {
+                        // one line: the main key and what it does (the rest is in the settings)
+                        if root.has-key && root.hints.length > 0: HorizontalLayout {
                             alignment: center;
-                            VerticalLayout {
-                                spacing: root.low ? 5px : 10px;
-                                for h in root.hints: HorizontalLayout {
-                                    spacing: 10px;
-                                    KeyCombo { keys: h.keys; width: 84px; }
-                                    Text {
-                                        text: h.text;
-                                        color: Theme.muted;
-                                        font-size: 12px;
-                                        vertical-alignment: center;
-                                        overflow: TextOverflow.elide;
-                                        width: min(220px, root.width - 32px - 94px);
-                                    }
-                                }
+                            spacing: 8px;
+                            KeyCombo { keys: root.hints[0].keys; }
+                            Text {
+                                text: root.hints[0].text;
+                                color: Theme.muted;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                overflow: TextOverflow.elide;
+                                max-width: root.width - 32px - 90px;
                             }
                         }
                     }
@@ -1922,19 +2065,23 @@ export component MainWindow inherits Window {
                                     alignment: start;
                                     Button { text: t.action-text; clicked => { root.turn-action(t.action); } }
                                 }
-                                // quick follow-ups under the newest answer: pictures that open into a word
+                                // what to ask next: the model's own suggestions, one per line
+                                if t.open && ti == root.feed.length - 1 && !t.waiting && !root.busy && !t.error && t.next.length > 0: VerticalLayout {
+                                    spacing: 0px;
+                                    for n in t.next: NextRow {
+                                        text: n;
+                                        scale: root.text-scale;
+                                        clicked => { root.next-clicked(n); }
+                                    }
+                                }
+                                // under the newest answer: translate and copy, nothing else
                                 if t.open && ti == root.feed.length - 1 && !t.waiting && !root.busy && !t.error: HorizontalLayout {
                                     spacing: 2px;
                                     padding-top: 2px;
-                                    for a[ai] in root.actions: ActionChip {
-                                        text: a.label;
-                                        icon: a.kind == 0 ? @image-url("icons/l-bulb.svg") : a.kind == 1 ? @image-url("icons/l-shorter.svg") : a.kind == 2 ? @image-url("icons/l-globe.svg") : @image-url("icons/l-sparkles.svg");
-                                        clicked => { root.quick-action(ai); }
-                                    }
                                     ActionChip {
-                                        text: @tr("Другой вариант");
-                                        icon: @image-url("icons/l-refresh.svg");
-                                        clicked => { root.retry(); }
+                                        text: @tr("Перевести");
+                                        icon: @image-url("icons/l-globe.svg");
+                                        clicked => { root.translate-answer(); }
                                     }
                                     Rectangle { horizontal-stretch: 1; min-width: 0px; }
                                     ActionChip {
@@ -1943,14 +2090,6 @@ export component MainWindow inherits Window {
                                         active: root.copy-done;
                                         grow-left: true;
                                         clicked => { root.copy-answer(); }
-                                    }
-                                    ActionChip {
-                                        text: @tr("Выделить");
-                                        icon: @image-url("icons/l-cursor.svg");
-                                        active: root.select-mode;
-                                        open-when-active: false;
-                                        grow-left: true;
-                                        clicked => { root.toggle-select(); }
                                     }
                                 }
                                 // a failed answer can be asked again
@@ -2120,6 +2259,35 @@ export component MainWindow inherits Window {
                                 }
                             }
 
+                            // ---- Режим: everyday / for tests / own, switched in one click ----
+                            SectionTitle { text: @tr("Режим"); }
+                            Segmented {
+                                items: [@tr("Повседневный"), @tr("Для тестов"), @tr("Свой")];
+                                tips: [@tr("Обычное окно и подробные ответы"), @tr("Ответ в маленьком окне поверх всего,\nпрозрачность 40 %, ответы короткие"), root.own-saved ? @tr("Твой сохранённый вид") : @tr("Настрой вид и нажми «Запомнить как «Свой»»")];
+                                current: root.mode-index;
+                                picked(i) => { root.mode-picked(i); }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: root.mode-index == 1 ? @tr("Ответ — в маленьком окне поверх всего, коротко")
+                                        : root.mode-index == 2 ? root.own-desc
+                                        : root.mode-index == 0 ? @tr("Обычное окно, подробные ответы")
+                                        : @tr("Вид изменён вручную");
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    overflow: TextOverflow.elide;
+                                    horizontal-stretch: 1;
+                                }
+                                LinkText {
+                                    text: @tr("Запомнить как «Свой»");
+                                    vertical-alignment: center;
+                                    tip: @tr("Сохранить текущие тему, размер текста,\nпрозрачность и «Поверх окон» как режим «Свой»");
+                                    clicked => { root.mode-save-own(); }
+                                }
+                            }
+
                             // ---- Нейросеть ----
                             SectionTitle { text: @tr("Нейросеть"); }
                             VerticalLayout {
@@ -2230,7 +2398,7 @@ export component MainWindow inherits Window {
                                     }
                                 }
                             }
-                            SettingRow {
+                            if root.advanced: SettingRow {
                                 icon: @image-url("icons/l-refresh.svg");
                                 label: @tr("Запасная нейросеть");
                                 sub: root.switch-sub;
@@ -2266,16 +2434,6 @@ export component MainWindow inherits Window {
 
                             if root.keys-hint != "": Text { text: root.keys-hint; color: Theme.muted; font-size: 12px; overflow: TextOverflow.elide; }
 
-                            // ---- Как отвечать ----
-                            SectionTitle { text: @tr("Как отвечать"); }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                StyleCard { title: @tr("Коротко"); sample: "x = 5"; selected: root.style-index == 0; tip: @tr("Только ответ, без объяснений"); clicked => { root.style-picked(0); } }
-                                StyleCard { title: @tr("С объяснением"); sample: @tr("x = 5 и почему"); selected: root.style-index == 1; tip: @tr("Ответ и пара предложений, почему так"); clicked => { root.style-picked(1); } }
-                                StyleCard { title: @tr("Подробно"); sample: @tr("Шаги 1, 2, 3…"); selected: root.style-index == 2; tip: @tr("Решение по шагам. Нейросеть думает дольше"); clicked => { root.style-picked(2); } }
-                            }
-                            if root.style-index < 0: Text { text: @tr("Сейчас свой промпт — он в «Расширенных»"); color: Theme.muted; font-size: 12px; overflow: TextOverflow.elide; }
-
                             // ---- Вид ----
                             Group {
                                 title: @tr("Вид");
@@ -2290,6 +2448,18 @@ export component MainWindow inherits Window {
                                     }
                                 }
                                 SettingRow {
+                                    icon: @image-url("icons/l-textsize.svg");
+                                    label: @tr("Размер текста");
+                                    last: !root.advanced;
+                                    Stepper {
+                                        steps: root.text-scales;
+                                        unit: " %";
+                                        index <=> root.text-scale-index;
+                                        changed(i) => { root.text-scale-changed(i); }
+                                    }
+                                }
+                                // colour, transparency and "on top": in "Расширенные"
+                                if root.advanced: SettingRow {
                                     icon: @image-url("icons/l-palette.svg");
                                     label: @tr("Цвет");
                                     HorizontalLayout {
@@ -2311,7 +2481,7 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
-                                if root.custom-open: VerticalLayout {
+                                if root.advanced && root.custom-open: VerticalLayout {
                                     padding-bottom: 10px;
                                     AccentPicker {
                                         h <=> root.custom-h;
@@ -2322,7 +2492,7 @@ export component MainWindow inherits Window {
                                         text-edited(t) => { root.custom-text-edited(t); }
                                     }
                                 }
-                                SettingRow {
+                                if root.advanced: SettingRow {
                                     icon: @image-url("icons/l-drop.svg");
                                     label: @tr("Прозрачность");
                                     HorizontalLayout {
@@ -2335,17 +2505,7 @@ export component MainWindow inherits Window {
                                         Text { text: Math.round(root.opacity-pct) + "%"; color: Theme.muted; font-size: 12px; vertical-alignment: center; min-width: 34px; }
                                     }
                                 }
-                                SettingRow {
-                                    icon: @image-url("icons/l-textsize.svg");
-                                    label: @tr("Размер текста");
-                                    Stepper {
-                                        steps: root.text-scales;
-                                        unit: " %";
-                                        index <=> root.text-scale-index;
-                                        changed(i) => { root.text-scale-changed(i); }
-                                    }
-                                }
-                                SettingRow {
+                                if root.advanced: SettingRow {
                                     icon: @image-url("icons/l-layers.svg");
                                     label: @tr("Поверх окон");
                                     sub: @tr("для игр и видео");
@@ -2353,7 +2513,7 @@ export component MainWindow inherits Window {
                                     last: !root.overlay-mode;
                                     Toggle { checked <=> root.overlay-mode; toggled => { root.overlay-changed(); } }
                                 }
-                                if root.overlay-mode: SettingRow {
+                                if root.advanced && root.overlay-mode: SettingRow {
                                     icon: @image-url("icons/l-textsize.svg");
                                     label: @tr("Текст поверх окон");
                                     last: true;
@@ -2435,7 +2595,7 @@ export component MainWindow inherits Window {
                                     label: @tr("Модель");
                                     Text { text: "Qwen 3.8 · 27B"; color: Theme.muted; font-size: 12px; }
                                 }
-                                FoldRow { icon: @image-url("icons/l-text.svg"); label: @tr("Свой промпт"); sub: @tr("инструкция нейросети"); open <=> root.fold-prompt; }
+                                FoldRow { icon: @image-url("icons/l-text.svg"); label: @tr("Свой промпт"); sub: @tr("инструкция нейросети"); open <=> root.fold-prompt; last: !root.fold-prompt; }
                                 if root.fold-prompt: VerticalLayout {
                                     spacing: 8px;
                                     padding-top: 8px;
@@ -2463,36 +2623,7 @@ export component MainWindow inherits Window {
                                         spacing: 8px;
                                         alignment: start;
                                         Button { text: @tr("Сохранить"); primary: true; clicked => { root.prompt-saved(); } }
-                                        Button { text: @tr("Сбросить"); tip: @tr("Вернуть встроенный промпт «Коротко»"); clicked => { root.style-picked(0); } }
-                                    }
-                                }
-                                FoldRow { icon: @image-url("icons/l-sparkles.svg"); label: @tr("Кнопки под ответом"); sub: @tr("Объясни, Короче…"); open <=> root.fold-actions; last: true; }
-                                if root.fold-actions: VerticalLayout {
-                                    spacing: 6px;
-                                    padding-top: 8px;
-                                    padding-bottom: 10px;
-                                    for a[ai] in root.action-items: HorizontalLayout {
-                                        spacing: 6px;
-                                        Field {
-                                            width: 96px;
-                                            text: a.label;
-                                            font-size: 12px;
-                                            placeholder: @tr("Подпись");
-                                            edited => { root.action-edited(ai, self.text, a.prompt); }
-                                        }
-                                        Field {
-                                            text: a.prompt;
-                                            font-size: 12px;
-                                            placeholder: @tr("Что попросить");
-                                            edited => { root.action-edited(ai, a.label, self.text); }
-                                        }
-                                        IconButton { y: 2px; icon: @image-url("icons/l-close.svg"); tip: @tr("Убрать кнопку"); clicked => { root.action-remove(ai); } }
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        alignment: start;
-                                        if root.action-items.length < 3: Button { text: @tr("Добавить"); clicked => { root.action-add(); } }
-                                        if root.actions-custom: Button { text: @tr("По умолчанию"); clicked => { root.actions-reset(); } }
+                                        Button { text: @tr("Сбросить"); tip: @tr("Вернуть встроенный промпт"); clicked => { root.style-picked(0); } }
                                     }
                                 }
                             }
@@ -3076,7 +3207,45 @@ export component VoicePill inherits Window {
     }
 }
 
+// A chip with an icon and a word on the panel next to a selected area ("Перевести", "Копировать текст").
+component SnipChip inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    callback clicked();
+    height: 30px;
+    width: sl.preferred-width + 44px;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    border-radius: 15px;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.subtle : Theme.line-strong;
+    background: ta.pressed ? Theme.line-strong : ta.has-hover ? Theme.hover : transparent;
+    animate background, border-color { duration: 140ms; }
+    Image {
+        x: 12px;
+        y: (parent.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        source: root.icon;
+        colorize: ta.has-hover ? Theme.fg : Theme.muted;
+    }
+    sl := Text {
+        x: 32px;
+        height: parent.height;
+        text: root.text;
+        color: Theme.fg;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 // Full-screen area picker: the frozen screenshot of the monitor, the user drags a rectangle over it.
+// After a selection a panel opens next to it: ask about it, translate it, or copy its text.
 export component SnipWindow inherits Window {
     no-frame: true;
     always-on-top: true;
@@ -3090,8 +3259,27 @@ export component SnipWindow inherits Window {
     in property <float> img-h: 1;
     // the selection as fractions of the screen (x, y, width, height); a plain click gives the whole screen
     callback done(float, float, float, float);
+    // a selected area and what to do with it: 0 ask (the text is the question, may be empty),
+    // 1 translate, 2 copy its text
+    callback act(int, string, float, float, float, float);
     callback cancelled();
+    // the caption of the window behind (empty: no such button) and its button
+    in property <string> window-title;
+    callback whole-window();
     public function grab-focus() { fs.focus(); }
+    // debug scenes only: a selection as if dragged with the mouse
+    public function demo-select(x: length, y: length, w: length, h: length) {
+        root.ax = x; root.ay = y; root.bx = x + w; root.by = y + h;
+        root.started = true;
+        root.selected = true;
+    }
+    // the panel next to the selection (off when the whole-screen shortcut is used)
+    in property <bool> with-panel: true;
+    property <bool> selected: false;
+    property <string> question;
+    function fire(kind: int) {
+        root.act(kind, root.question, root.sx / root.width, root.sy / root.height, root.sw / root.width, root.sh / root.height);
+    }
 
     property <length> ax;
     property <length> ay;
@@ -3104,85 +3292,128 @@ export component SnipWindow inherits Window {
     property <length> sw: abs(root.bx - root.ax);
     property <length> sh: abs(root.by - root.ay);
     property <bool> intro: false;
-    property <color> dim: #000000a6;
+    // a light shade like Google Lens: everything stays readable
+    property <color> dim: #00000059;
     Timer { interval: 16ms; running: !root.intro; triggered => { root.intro = true; } }
+    property <length> r: min(14px, root.sw / 4, root.sh / 4);
 
     Image { width: parent.width; height: parent.height; source: root.shot; image-fit: fill; }
 
-    // before a selection: the whole screen dims in; during it, four bands leave the selection bright
-    if !root.started: Rectangle { background: root.dim; }
-    if root.started: Rectangle { x: 0; y: 0; width: parent.width; height: root.sy; background: root.dim; }
-    if root.started: Rectangle { x: 0; y: root.sy + root.sh; width: parent.width; height: parent.height - root.sy - root.sh; background: root.dim; }
-    if root.started: Rectangle { x: 0; y: root.sy; width: root.sx; height: root.sh; background: root.dim; }
-    if root.started: Rectangle { x: root.sx + root.sw; y: root.sy; width: parent.width - root.sx - root.sw; height: root.sh; background: root.dim; }
+    // the shade fades in; the selection is cut out of it with round corners
+    Rectangle { background: root.dim; opacity: root.intro ? 1 : 0; animate opacity { duration: 180ms; easing: ease-out; } }
     if root.started: Rectangle {
-        x: root.sx - 1px;
-        y: root.sy - 1px;
-        width: root.sw + 2px;
-        height: root.sh + 2px;
-        border-width: 2px;
-        border-color: Theme.accent;
-        border-radius: 2px;
+        // soft light around the selection
+        x: root.sx;
+        y: root.sy;
+        width: root.sw;
+        height: root.sh;
+        border-radius: root.r;
+        background: #000000;
+        drop-shadow-blur: 28px;
+        drop-shadow-color: #ffffff40;
     }
-    // crosshair lines that follow the pointer before dragging
-    if !root.dragging && ta.has-hover: Rectangle { x: ta.mouse-x; y: 0; width: 1px; height: parent.height; background: Theme.accent.with-alpha(0.55); }
-    if !root.dragging && ta.has-hover: Rectangle { x: 0; y: ta.mouse-y; width: parent.width; height: 1px; background: Theme.accent.with-alpha(0.55); }
-
-    // size of the selection in real pixels
     if root.started: Rectangle {
-        x: min(root.sx, parent.width - self.width - 4px);
-        y: root.sy > 34px ? root.sy - 30px : min(root.sy + root.sh + 6px, parent.height - self.height - 4px);
-        width: size-label.preferred-width + 16px;
-        height: 24px;
-        border-radius: 6px;
-        background: #000000c8;
-        size-label := Text {
-            text: Math.round(root.sw / root.width * root.img-w) + " × " + Math.round(root.sh / root.height * root.img-h);
-            color: #ffffff;
-            font-size: 12px;
-            vertical-alignment: center;
-            horizontal-alignment: center;
+        x: root.sx;
+        y: root.sy;
+        width: root.sw;
+        height: root.sh;
+        border-radius: root.r;
+        clip: true;
+        Image {
+            x: -root.sx;
+            y: -root.sy;
+            width: root.width;
+            height: root.height;
+            source: root.shot;
+            image-fit: fill;
         }
     }
-
-    // hint at the top; slides down when the picker opens, fades away once the user starts selecting
-    Rectangle {
-        width: hint.preferred-width + 32px;
-        height: 36px;
-        x: (parent.width - self.width) / 2;
-        y: root.intro ? 28px : 10px;
-        opacity: root.started ? 0 : (root.intro ? 1 : 0);
-        animate y { duration: 260ms; easing: ease-out; }
-        animate opacity { duration: 200ms; }
-        border-radius: 18px;
-        background: #1b1c20e6;
-        border-width: 1px;
-        border-color: #ffffff22;
-        hint := Text {
-            text: @tr("Выдели область мышью   ·   клик — весь экран   ·   Esc — отмена");
-            color: #ececf0;
-            font-size: 13px;
-            vertical-alignment: center;
-            horizontal-alignment: center;
-        }
+    // white corner brackets
+    if root.started: Path {
+        x: root.sx - 6px; y: root.sy - 6px; width: 28px; height: 28px; viewbox-width: 28; viewbox-height: 28;
+        commands: "M 3 26 L 3 14 A 11 11 0 0 1 14 3 L 26 3";
+        stroke: #ffffff; stroke-width: 4px;
     }
+    if root.started: Path {
+        x: root.sx + root.sw - 22px; y: root.sy - 6px; width: 28px; height: 28px; viewbox-width: 28; viewbox-height: 28;
+        commands: "M 2 3 L 14 3 A 11 11 0 0 1 25 14 L 25 26";
+        stroke: #ffffff; stroke-width: 4px;
+    }
+    if root.started: Path {
+        x: root.sx + root.sw - 22px; y: root.sy + root.sh - 22px; width: 28px; height: 28px; viewbox-width: 28; viewbox-height: 28;
+        commands: "M 25 2 L 25 14 A 11 11 0 0 1 14 25 L 2 25";
+        stroke: #ffffff; stroke-width: 4px;
+    }
+    if root.started: Path {
+        x: root.sx - 6px; y: root.sy + root.sh - 22px; width: 28px; height: 28px; viewbox-width: 28; viewbox-height: 28;
+        commands: "M 26 25 L 14 25 A 11 11 0 0 1 3 14 L 3 2";
+        stroke: #ffffff; stroke-width: 4px;
+    }
+
+    // the corners of a finished selection can be dragged: 0 top left, 1 top right, 2 bottom right, 3 bottom left
+    property <bool> resizing: false;
+    pure function corner-at(x: length, y: length) -> int {
+        if (!root.selected) { return -1; }
+        if (abs(x - root.sx) < 18px && abs(y - root.sy) < 18px) { return 0; }
+        if (abs(x - root.sx - root.sw) < 18px && abs(y - root.sy) < 18px) { return 1; }
+        if (abs(x - root.sx - root.sw) < 18px && abs(y - root.sy - root.sh) < 18px) { return 2; }
+        if (abs(x - root.sx) < 18px && abs(y - root.sy - root.sh) < 18px) { return 3; }
+        return -1;
+    }
+    property <int> hover-corner: root.corner-at(ta.mouse-x, ta.mouse-y);
+    out property <int> demo-corner: root.hover-corner;
 
     ta := TouchArea {
-        mouse-cursor: MouseCursor.crosshair;
+        mouse-cursor: root.resizing
+            ? (((root.bx > root.ax) == (root.by > root.ay)) ? MouseCursor.nwse-resize : MouseCursor.nesw-resize)
+            : (root.hover-corner == 0 || root.hover-corner == 2) ? MouseCursor.nwse-resize
+            : (root.hover-corner == 1 || root.hover-corner == 3) ? MouseCursor.nesw-resize
+            : MouseCursor.crosshair;
         pointer-event(e) => {
             if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
                 root.cancelled();
+            } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down && root.hover-corner >= 0) {
+                // a corner is grabbed: the opposite one stays where it is
+                let c = root.hover-corner;
+                let left = root.sx;
+                let top = root.sy;
+                let right = root.sx + root.sw;
+                let bottom = root.sy + root.sh;
+                root.ax = (c == 0 || c == 3) ? right : left;
+                root.ay = (c == 0 || c == 1) ? bottom : top;
+                root.bx = (c == 0 || c == 3) ? left : right;
+                root.by = (c == 0 || c == 1) ? top : bottom;
+                root.resizing = true;
+                root.dragging = true;
+                root.selected = false;
+            } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up && root.resizing) {
+                root.resizing = false;
+                root.dragging = false;
+                if (root.sw >= 6px && root.sh >= 6px) {
+                    // the typed question stays
+                    root.selected = true;
+                    qf.focus-it();
+                } else {
+                    root.started = false;
+                }
             } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                // a press outside the panel starts a new selection
                 root.ax = self.mouse-x;
                 root.ay = self.mouse-y;
                 root.bx = root.ax;
                 root.by = root.ay;
                 root.dragging = true;
                 root.started = false;
+                root.selected = false;
+                fs.focus();
             } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up && root.dragging) {
                 root.dragging = false;
                 if (root.sw < 6px || root.sh < 6px) {
                     root.done(0, 0, 1, 1);
+                } else if (root.with-panel) {
+                    root.selected = true;
+                    root.question = "";
+                    qf.focus-it();
                 } else {
                     root.done(root.sx / root.width, root.sy / root.height, root.sw / root.width, root.sh / root.height);
                 }
@@ -3206,10 +3437,148 @@ export component SnipWindow inherits Window {
                 return accept;
             }
             if (e.text == Key.Return) {
-                root.done(0, 0, 1, 1);
+                if (root.selected) {
+                    root.fire(0);
+                } else {
+                    root.done(0, 0, 1, 1);
+                }
                 return accept;
             }
             return reject;
+        }
+    }
+
+    // hint at the top; slides down when the picker opens, fades away once the user starts selecting.
+    // With a window behind: a button to ask about that whole window instead.
+    Rectangle {
+        width: hint-row.preferred-width + 12px;
+        height: 40px;
+        x: (parent.width - self.width) / 2;
+        y: root.intro ? 28px : 10px;
+        opacity: root.started ? 0 : (root.intro ? 1 : 0);
+        visible: !root.started;
+        animate y { duration: 260ms; easing: ease-out; }
+        animate opacity { duration: 200ms; }
+        border-radius: 20px;
+        background: #1b1c20e6;
+        border-width: 1px;
+        border-color: #ffffff22;
+        TouchArea { }
+        hint-row := HorizontalLayout {
+            x: 6px;
+            padding-left: 14px;
+            spacing: 12px;
+            alignment: start;
+            hint := Text {
+                text: @tr("Выдели, о чём спросить   ·   клик — весь экран   ·   Esc — отмена");
+                color: #ececf0;
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+            if root.window-title != "": Rectangle {
+                y: 4px;
+                height: 32px;
+                width: wl.preferred-width + 24px;
+                border-radius: 16px;
+                background: wta.pressed ? Theme.accent.darker(0.15) : wta.has-hover ? Theme.accent.brighter(0.06) : Theme.accent;
+                accessible-role: button;
+                accessible-label: wl.text;
+                accessible-action-default => { root.whole-window(); }
+                wl := Text {
+                    text: @tr("Всё окно «{}»", root.window-title);
+                    color: Theme.accent-ink;
+                    font-size: 12px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                wta := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => { root.whole-window(); }
+                }
+            }
+        }
+    }
+
+    // the panel under the selection (above it when there is no room below, inside it as a last resort)
+    property <length> card-w: 380px;
+    property <length> card-h: 92px;
+    property <length> below: root.sy + root.sh + 10px;
+    property <length> above: root.sy - root.card-h - 10px;
+    FocusScope {
+        visible: root.selected;
+        x: clamp(root.sx + (root.sw - root.card-w) / 2, 8px, root.width - root.card-w - 8px);
+        y: root.below + root.card-h < root.height - 8px ? root.below
+            : root.above > 8px ? root.above
+            : root.sy + root.sh - root.card-h - 10px;
+        width: root.card-w;
+        height: root.card-h;
+        // Esc and Enter reach the panel before the field
+        capture-key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                root.cancelled();
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            drop-shadow-blur: 18px;
+            drop-shadow-color: #00000080;
+            drop-shadow-offset-y: 4px;
+            border-radius: 14px;
+            background: Theme.window;
+            border-width: 1px;
+            border-color: Theme.line-strong;
+            // the clicks on the panel must not start a new selection
+            TouchArea { }
+            VerticalLayout {
+                padding: 10px;
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    qf := Field {
+                        height: 34px;
+                        horizontal-stretch: 1;
+                        font-size: 13px;
+                        text <=> root.question;
+                        placeholder: @tr("Спроси про это или просто нажми Enter");
+                        accepted => { root.fire(0); }
+                    }
+                    Rectangle {
+                        width: 34px;
+                        height: 34px;
+                        border-radius: 17px;
+                        background: send-ta.pressed ? Theme.accent.darker(0.15) : send-ta.has-hover ? Theme.accent.brighter(0.06) : Theme.accent;
+                        accessible-role: button;
+                        accessible-label: @tr("Спросить");
+                        accessible-action-default => { root.fire(0); }
+                        Image {
+                            width: 16px;
+                            height: 16px;
+                            source: @image-url("icons/l-arrow.svg");
+                            colorize: Theme.accent-ink;
+                        }
+                        send-ta := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.fire(0); }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    SnipChip {
+                        icon: @image-url("icons/l-globe.svg");
+                        text: @tr("Перевести");
+                        clicked => { root.fire(1); }
+                    }
+                    SnipChip {
+                        icon: @image-url("icons/l-copy.svg");
+                        text: @tr("Копировать текст");
+                        clicked => { root.fire(2); }
+                    }
+                }
+            }
         }
     }
 }

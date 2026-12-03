@@ -24,8 +24,39 @@ pub struct Block {
     pub label: String,
 }
 
-/// The answer without the old "more" marker (answers from the history of earlier versions).
+/// Since 1.5 the answer may end with a line "<<<NEXT>>> step | step | step": what the user may
+/// want to ask next. It is shown as buttons, never as text.
+pub const NEXT_MARK: &str = "<<<NEXT>>>";
+
+/// The answer without the suggestions line, and the suggestions (at most three, short).
+/// While the answer streams in, a half-written marker ("<<<NE") is hidden too.
+pub fn split_next(text: &str) -> (String, Vec<String>) {
+    if let Some(i) = text.find(NEXT_MARK) {
+        let next = text[i + NEXT_MARK.len()..]
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split('|')
+            .map(|s| s.trim().trim_matches(|c: char| c == '"' || c == '«' || c == '»' || c == '*').trim().to_string())
+            .filter(|s| !s.is_empty() && s.chars().count() <= 60)
+            .take(3)
+            .collect();
+        return (text[..i].trim_end().to_string(), next);
+    }
+    // a marker that is still arriving: "<", "<<<", "<<<NEX"
+    let t = text.trim_end();
+    for k in (1..NEXT_MARK.len()).rev() {
+        if t.ends_with(&NEXT_MARK[..k]) {
+            return (t[..t.len() - k].trim_end().to_string(), Vec::new());
+        }
+    }
+    (text.to_string(), Vec::new())
+}
+
+/// The answer without the old "more" marker (answers from the history of earlier versions)
+/// and without the suggestions line.
 pub fn without_mark(text: &str) -> String {
+    let text = &split_next(text).0;
     match text.find(MORE_MARK) {
         Some(i) => {
             let (short, detail) = (text[..i].trim(), text[i + MORE_MARK.len()..].trim());
@@ -463,6 +494,18 @@ pub fn latex(src: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggestions_line_becomes_buttons() {
+        let (body, next) = split_next("**B) Канберра**\n\nПотому что…\n<<<NEXT>>> Объясни подробнее | «Дай похожий вопрос» | Переведи на английский | Лишнее");
+        assert_eq!(body, "**B) Канберра**\n\nПотому что…");
+        assert_eq!(next, vec!["Объясни подробнее", "Дай похожий вопрос", "Переведи на английский"]);
+        // half-written marker while streaming
+        assert_eq!(split_next("Ответ\n<<<NE").0, "Ответ");
+        assert_eq!(split_next("Ответ\n<").0, "Ответ");
+        assert_eq!(split_next("x > 1").0, "x > 1");
+        assert_eq!(plain("A\n<<<NEXT>>> b | c"), "A");
+    }
 
     #[test]
     fn old_marker_is_dropped() {

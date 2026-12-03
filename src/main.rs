@@ -11,7 +11,9 @@ mod llm;
 mod logging;
 mod md;
 mod native;
+mod ocr;
 mod update;
+mod wintext;
 mod voice;
 
 #[cfg(debug_assertions)]
@@ -126,6 +128,8 @@ struct DragState {
 enum Composer {
     Free,
     Selection(String),
+    /// "Спросить про всё окно": its caption and its whole text
+    Window(String, String),
     /// screenshots live in `pending` like pasted images, so they get thumbnails
     Shot,
     FollowUp,
@@ -197,6 +201,8 @@ struct App {
     picker: Option<SnipWindow>,
     picker_src: Option<(u32, u32, Vec<u8>)>,
     picker_ctx: (u64, bool),
+    /// the window that was in front when Alt+W opened the area picker: "Спросить про всё окно"
+    win_target: Option<(isize, String)>,
     toast_gen: u64,
     save_gen: u64,
     tray: Option<tray_icon::TrayIcon>,
@@ -277,6 +283,75 @@ fn files_word(n: usize) -> String {
         _ => "файлов",
     };
     format!("{n} {word}")
+}
+
+/// The first paragraph is highlighted as the answer itself; a long one is cut after its first
+/// sentence, so that only that sentence is highlighted and the rest reads as usual.
+fn lead_split(mut blocks: Vec<md::Block>) -> (Vec<md::Block>, bool) {
+    let Some(first) = blocks.first() else { return (blocks, false) };
+    if first.kind != md::Kind::Para {
+        return (blocks, false);
+    }
+    if first.text.chars().count() <= 160 {
+        return (blocks, true);
+    }
+    let text = first.text.clone();
+    let cut = text
+        .char_indices()
+        .filter(|(i, c)| matches!(c, '.' | '!' | '?') && text[i + c.len_utf8()..].starts_with(|n: char| n == ' ' || n == '\n'))
+        .map(|(i, c)| i + c.len_utf8())
+        .find(|&i| text[..i].chars().count() >= 20);
+    match cut {
+        Some(i) if text[..i].chars().count() <= 220 && i < text.len() => {
+            let rest = text[i..].trim().to_string();
+            blocks[0].text = text[..i].trim().to_string();
+            blocks.insert(1, md::Block { kind: md::Kind::Para, text: rest, label: String::new() });
+            (blocks, true)
+        }
+        // one very long sentence: not highlighted at all
+        _ => (blocks, false),
+    }
+}
+
+/// "поверх окон · 70 % · текст 110 %": what the own mode sets, in a few words.
+fn mode_desc(m: &config::ModeSet) -> String {
+    let mut parts = vec![if m.overlay_mode { i18n::tr("поверх окон") } else { i18n::tr("обычное окно") }];
+    parts.push(format!("{} %", (m.opacity * 100.0).round() as i32));
+    if m.text_scale != 100 {
+        parts.push(i18n::trf("текст {n} %", &[("n", &m.text_scale.to_string())]));
+    }
+    match m.theme.as_str() {
+        "dark" => parts.push(i18n::tr("тёмная")),
+        "light" => parts.push(i18n::tr("светлая")),
+        _ => {}
+    }
+    parts.join(" · ")
+}
+
+/// A window caption without the program's name ("Статья — Mozilla Firefox" → "Статья"), at most 40 letters.
+fn short_title(t: &str) -> String {
+    const APP_WORDS: [&str; 18] = [
+        "Edge", "Chrome", "Firefox", "InPrivate", "Opera", "Brave", "Yandex", "Яндекс", "Notepad", "Блокнот",
+        "Word", "Excel", "PowerPoint", "Acrobat", "Профиль", "Личный", "Profile", "Personal",
+    ];
+    let mut t = t.trim().replace('\u{200b}', "");
+    for round in 0..4 {
+        // the last " — tail" or ": tail"; a dash tail goes always the first time, the rest only
+        // when it names a program or a browser profile
+        let cut = [" — ", " - ", " – ", ": "]
+            .iter()
+            .filter_map(|sep| t.rfind(sep).map(|i| (i, sep.len(), *sep == ": ")))
+            .max_by_key(|(i, _, _)| *i);
+        let Some((i, len, colon)) = cut else { break };
+        let tail = &t[i + len..];
+        let names_app = APP_WORDS.iter().any(|w| tail.contains(w));
+        if i == 0 || tail.chars().count() > 40 || !(names_app || (round == 0 && !colon)) {
+            break;
+        }
+        t.truncate(i);
+    }
+    let t = t.trim();
+    if t.chars().count() > 40 { t.chars().take(39).collect::<String>() + "…" } else { t.to_string() }
 }
 
 fn make_image(w: u32, h: u32, rgba: &[u8]) -> Image {
@@ -668,6 +743,66 @@ impl App {
         if !config::save(&self.store, &self.cfg) {
             self.ui().set_settings_note(i18n::tr("Не удалось сохранить настройки. Проверь доступ к папке данных.").into());
         }
+        self.refresh_mode();
+    }
+
+    /// Which mode the current look is, for the switch in the title bar and in the settings.
+    fn refresh_mode(&self) {
+        let ui = self.ui();
+        ui.set_mode_index(self.cfg.mode_index());
+        ui.set_own_saved(self.cfg.own_mode.is_some());
+        ui.set_own_desc(self.cfg.own_mode.as_ref().map(mode_desc).unwrap_or_default().into());
+    }
+
+    /// A mode picked in the title bar or in the settings: applied at once.
+    fn pick_mode(&mut self, i: i32) {
+        match i {
+            0 => {
+                self.cfg.overlay_mode = false;
+                self.cfg.opacity = Some(1.0);
+            }
+            1 => {
+                self.cfg.overlay_mode = true;
+                self.cfg.opacity = Some(config::TEST_OPACITY);
+            }
+            _ => {
+                let Some(m) = self.cfg.own_mode.clone() else {
+                    // nothing saved yet: the current look becomes "Свой"
+                    return self.save_own_mode();
+                };
+                self.cfg.overlay_mode = m.overlay_mode;
+                self.cfg.opacity = Some(m.opacity.clamp(config::MIN_OPACITY, 1.0));
+                if config::OVERLAY_FONTS.contains(&m.overlay_font) {
+                    self.cfg.overlay_font = Some(m.overlay_font);
+                }
+                if config::TEXT_SCALES.contains(&m.text_scale) {
+                    self.cfg.text_scale = Some(m.text_scale);
+                }
+                self.cfg.theme = m.theme.clone();
+            }
+        }
+        self.apply_alpha();
+        self.apply_theme();
+        let ui = self.ui();
+        ui.set_overlay_mode(self.cfg.overlay_mode);
+        ui.set_opacity_pct((self.cfg.opacity() * 100.0).round());
+        ui.set_overlay_font_index(self.cfg.overlay_font_index() as i32);
+        ui.set_text_scale(self.cfg.text_scale() as f32 / 100.0);
+        ui.set_text_scale_index(config::TEXT_SCALES.iter().position(|&x| x == self.cfg.text_scale()).unwrap_or(1) as i32);
+        ui.set_theme_index(match self.cfg.theme_mode() {
+            "dark" => 1,
+            "light" => 2,
+            _ => 0,
+        });
+        self.save_now();
+        self.render();
+    }
+
+    /// "Запомнить как «Свой»": the current look is kept as the own mode.
+    fn save_own_mode(&mut self) {
+        self.cfg.own_mode = Some(self.cfg.mode_set());
+        self.save_now();
+        self.flash_pill(&i18n::tr("Запомнено как режим «Свой»"));
     }
 
     /// A colour from the palette: becomes the accent, and the HEX field shows it.
@@ -847,9 +982,11 @@ impl App {
         let blocks: Vec<BlockItem> = if t.is_error {
             vec![BlockItem { kind: 0, text: text.as_str().into(), rich: slint::StyledText::from_plain_text(&text), label: "".into() }]
         } else {
-            md::parse(&text)
+            let (parts, lead) = lead_split(md::parse(&text));
+            parts
                 .into_iter()
-                .map(|b| {
+                .enumerate()
+                .map(|(i, b)| {
                     let plain = !matches!(b.kind, md::Kind::Code | md::Kind::Formula);
                     let rich = if plain {
                         slint::StyledText::from_markdown(&md::inline_markdown(&b.text, accent)).unwrap_or_else(|_| slint::StyledText::from_plain_text(&md::plain_inline(&b.text)))
@@ -857,7 +994,9 @@ impl App {
                         slint::StyledText::default()
                     };
                     let txt = if b.kind == md::Kind::Heading { md::plain_inline(&b.text) } else { b.text };
-                    BlockItem { kind: b.kind as i32, text: txt.into(), rich, label: b.label.into() }
+                    // the first paragraph is the answer itself: highlighted
+                    let kind = if i == 0 && lead && b.kind == md::Kind::Para { 7 } else { b.kind as i32 };
+                    BlockItem { kind, text: txt.into(), rich, label: b.label.into() }
                 })
                 .collect()
         };
@@ -867,12 +1006,16 @@ impl App {
             "settings" => i18n::tr("Открыть настройки"),
             _ => String::new(),
         };
+        let next: Vec<SharedString> = if t.is_error || t.waiting { Vec::new() } else { md::split_next(&t.text).1.into_iter().map(Into::into).collect() };
+        // which service answered is told only when something went wrong
+        let note = if t.is_error { t.note.as_str() } else { "" };
         FeedItem {
+            next: ModelRc::new(VecModel::from(next)),
             q: question_line(&t.question).into(),
             shots: t.shots as i32,
             files: t.files.as_str().into(),
             blocks: ModelRc::new(VecModel::from(blocks)),
-            note: t.note.as_str().into(),
+            note: note.into(),
             error: t.is_error,
             action: t.action.as_str().into(),
             action_text: action_text.into(),
@@ -915,6 +1058,7 @@ impl App {
         ui.set_status_text(self.status.as_str().into());
         ui.set_text_scale(self.cfg.text_scale() as f32 / 100.0);
         ui.set_select_mode(self.select_mode);
+        self.refresh_mode();
         let last = self.turns.last();
         if self.select_mode {
             ui.set_select_text(last.map(|t| md::plain(&t.text)).unwrap_or_default().into());
@@ -1163,6 +1307,7 @@ impl App {
         let ui = self.ui();
         let p = match &self.composer {
             Some(Composer::Selection(_)) => i18n::tr("Что сделать? Enter — спросить"),
+            Some(Composer::Window(..)) => i18n::tr("Что сделать? Enter — перескажу коротко"),
             Some(Composer::Shot) => i18n::tr("Что сделать? Enter — решить"),
             _ if self.turns.is_empty() => i18n::tr("Задай вопрос"),
             _ => i18n::tr("Уточни ответ"),
@@ -1243,6 +1388,20 @@ impl App {
                     self.send(Request { extra: combined, images: imgs, files, ..Default::default() }, Some(text.clone()), text, false);
                 }
             }
+            Composer::Window(title, text) => {
+                let imgs = self.take_pending();
+                let mut files = self.take_files();
+                files.insert(0, llm::Attachment { name: title.clone(), text });
+                self.new_chat();
+                let q = if extra.is_empty() { llm::WINDOW_SUMMARY.to_string() } else { extra.clone() };
+                let shown = if extra.is_empty() { i18n::trf("Коротко: «{title}»", &[("title", &title)]) } else { extra.clone() };
+                let record = format!("[{title}] {shown}");
+                if imgs.is_empty() {
+                    self.send(Request { text: q, files, ..Default::default() }, Some(record), shown, false);
+                } else {
+                    self.send(Request { extra: q, images: imgs, files, ..Default::default() }, Some(record), shown, false);
+                }
+            }
             Composer::Shot => {
                 if self.pending.is_empty() {
                     // every snapshot was removed: what is left is an ordinary question
@@ -1277,6 +1436,25 @@ impl App {
             let rq = if q.is_empty() { i18n::tr("[скриншот]") } else { q.clone() };
             let show = shown.unwrap_or_else(|| if q.is_empty() { i18n::tr("Снимок экрана") } else { q.clone() });
             self.send(Request { extra: q, images: imgs, history, files, voice, ..Default::default() }, Some(rq), show, false);
+        }
+    }
+
+    /// A suggestion under the answer: asked as the next question of the dialog.
+    fn ask_next(&mut self, q: String) {
+        if self.busy || q.trim().is_empty() {
+            return;
+        }
+        self.ask_in_chat(q.trim().to_string(), None, false);
+    }
+
+    /// "Перевести" under the answer: Russian into English, anything else into Russian.
+    fn translate_answer(&mut self) {
+        if self.busy || self.turns.is_empty() {
+            return;
+        }
+        self.ask_in_chat(llm::TRANSLATE_ANSWER.to_string(), Some(i18n::tr("Перевести")), false);
+        if let Some(t) = self.turns.last_mut() {
+            t.quick = true;
         }
     }
 
@@ -1691,9 +1869,13 @@ impl App {
     /// asked at once. Our own window in front: it is the screen that is meant.
     fn smart_ask(&mut self) {
         if self.is_foreground() {
+            self.win_target = None;
             self.shot_auto = true;
             return self.start_screenshot();
         }
+        let fg = native::foreground();
+        let title = wintext::title(fg);
+        self.win_target = if fg != 0 && !title.trim().is_empty() { Some((fg, title)) } else { None };
         std::thread::spawn(|| {
             let text = clip::grab_selection(SMART_COPY_WAIT);
             let _ = slint::invoke_from_event_loop(move || {
@@ -1798,7 +1980,9 @@ impl App {
             self.hide_window();
         }
         let token = self.snip_token.clone();
-        let mode = self.cfg.shot_mode_index();
+        // the one-key Alt+W always opens the area picker: drag an area for the panel,
+        // click or Enter for the whole screen at once
+        let mode = if self.shot_auto { 0 } else { self.cfg.shot_mode_index() };
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
             if mode == 0 {
@@ -1883,7 +2067,12 @@ impl App {
         win.set_img_h(h as f32);
         win.window().set_position(slint::PhysicalPosition::new(x, y));
         win.window().set_size(slint::PhysicalSize::new(w, h));
+        win.set_with_panel(self.shot_auto);
+        let title = if self.shot_auto { self.win_target.as_ref().map(|(_, t)| short_title(t)).unwrap_or_default() } else { String::new() };
+        win.set_window_title(title.into());
+        win.on_whole_window(|| with_app(|a| a.ask_whole_window()));
         win.on_done(|fx, fy, fw, fh| with_app(|a| a.picker_closed(Some([fx, fy, fw, fh]))));
+        win.on_act(|kind, text, fx, fy, fw, fh| with_app(|a| a.picker_act(kind, text.to_string(), [fx, fy, fw, fh])));
         win.on_cancelled(|| with_app(|a| a.picker_closed(None)));
         if let Err(e) = win.show() {
             log_err(&format!("area picker show: {e}"));
@@ -1933,6 +2122,126 @@ impl App {
                 Self::trim_memory_soon();
             }
         }
+    }
+
+    /// "Спросить про всё окно": the picker goes away, the window's text is read on a helper thread.
+    fn ask_whole_window(&mut self) {
+        let Some(win) = self.picker.take() else { return };
+        let _ = win.hide();
+        Timer::single_shot(Duration::from_millis(50), move || drop(win));
+        self.picker_src = None;
+        self.shot_auto = false;
+        let Some((h, title)) = self.win_target.take() else { return };
+        let my = self.snip_token.load(Ordering::SeqCst);
+        self.show_pill(2, &i18n::tr("Читаю окно…"));
+        std::thread::spawn(move || {
+            let text = wintext::read(h);
+            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.window_text_ready(title, text, my)));
+        });
+    }
+
+    fn window_text_ready(&mut self, title: String, text: String, my: u64) {
+        if self.snip_token.load(Ordering::SeqCst) != my {
+            return self.hide_pill();
+        }
+        if text.trim().chars().count() < 20 {
+            return self.flash_pill(&i18n::tr("Это окно не отдаёт свой текст. Выдели область на экране."));
+        }
+        self.hide_pill();
+        let title = short_title(&title);
+        self.new_chat();
+        let label = i18n::trf("Прочитано окно «{title}»", &[("title", &title)]);
+        self.show_composer(&label, Composer::Window(title, text), false);
+        self.show_window();
+    }
+
+    /// The panel next to a selected area: 0 ask (with the typed words, if any), 1 translate, 2 copy its text.
+    fn picker_act(&mut self, kind: i32, text: String, f: [f32; 4]) {
+        let Some(win) = self.picker.take() else { return };
+        let _ = win.hide();
+        Timer::single_shot(Duration::from_millis(50), move || drop(win));
+        self.shot_auto = false;
+        let Some((w, h, px)) = self.picker_src.take() else { return };
+        let (my, _) = self.picker_ctx;
+        std::thread::spawn(move || {
+            let (cw, ch, cpx) = clip::crop_rgba(w, h, &px, f);
+            if kind == 2 {
+                let found = ocr::recognize(cw, ch, &cpx);
+                let shot = if found.is_none() { clip::prepare_shot(cw, ch, cpx) } else { None };
+                let _ = slint::invoke_from_event_loop(move || with_app(|a| a.area_text(found, shot, my)));
+                return;
+            }
+            let shot = clip::prepare_shot(cw, ch, cpx);
+            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.ask_about_area(kind, text, shot, my)));
+        });
+    }
+
+    fn ask_about_area(&mut self, kind: i32, text: String, shot: Option<clip::Shot>, my: u64) {
+        if self.snip_token.load(Ordering::SeqCst) != my {
+            return;
+        }
+        self.new_chat();
+        let Some((b64, _)) = shot else {
+            self.show_status(&i18n::tr("Снимок экрана не удался."));
+            return self.show_window();
+        };
+        let text = text.trim().to_string();
+        let (extra, label) = match kind {
+            1 => (llm::TRANSLATE_NOTE.to_string(), i18n::tr("Перевести снимок")),
+            _ if text.is_empty() => (String::new(), i18n::tr("Снимок экрана")),
+            _ => (text.clone(), text.clone()),
+        };
+        let record = if kind == 1 || text.is_empty() { format!("{} {label}", i18n::tr("[скриншот]")) } else { format!("{} {text}", i18n::tr("[скриншот]")) };
+        self.send(Request { images: vec![b64], extra, ..Default::default() }, Some(record), label, false);
+        if self.cfg.overlay_mode {
+            self.show_overlay();
+        } else {
+            self.show_window();
+        }
+    }
+
+    /// "Копировать текст": the text Windows found in the area goes to the clipboard; a note at the
+    /// bottom of the screen says so. Without a Windows recogniser the model reads it instead.
+    fn area_text(&mut self, found: Option<String>, shot: Option<clip::Shot>, my: u64) {
+        if self.snip_token.load(Ordering::SeqCst) != my {
+            return;
+        }
+        let note = match found {
+            Some(t) if !t.is_empty() => {
+                clip::set_text(&t);
+                let n = t.chars().count();
+                i18n::trf("Текст скопирован ({n} симв.)", &[("n", &n.to_string())])
+            }
+            Some(_) => i18n::tr("На снимке не нашлось текста."),
+            None => {
+                let Some((b64, _)) = shot else { return };
+                self.new_chat();
+                self.send(
+                    Request { images: vec![b64], extra: llm::OCR_NOTE.to_string(), ..Default::default() },
+                    Some(format!("{} {}", i18n::tr("[скриншот]"), i18n::tr("Текст со снимка"))),
+                    i18n::tr("Текст со снимка"),
+                    false,
+                );
+                return self.show_window();
+            }
+        };
+        self.flash_pill(&note);
+    }
+
+    /// A short message in the pill at the bottom of the screen.
+    fn flash_pill(&mut self, text: &str) {
+        if self.voice.is_some() {
+            return;
+        }
+        self.show_pill(2, text);
+        let id = self.voice_id;
+        Timer::single_shot(Duration::from_millis(2500), move || {
+            with_app(|a| {
+                if a.voice.is_none() && a.voice_id == id {
+                    a.hide_pill();
+                }
+            })
+        });
     }
 
     // ---------- pasted images ----------
@@ -3187,6 +3496,10 @@ fn main() {
     };
     let fresh = !config::exists();
     let mut cfg = config::load(&store);
+    // 1.5: no more "Как отвечать"; a ready-made style chosen there becomes the one built-in shape
+    if llm::PRESETS.iter().any(|p| p.trim() == cfg.prompt.trim()) {
+        cfg.prompt.clear();
+    }
     let mut news_pending = false;
     #[cfg(feature = "test-copy")]
     {
@@ -3323,6 +3636,7 @@ fn main() {
         picker: None,
         picker_src: None,
         picker_ctx: (0, false),
+        win_target: None,
         toast_gen: 0,
         save_gen: 0,
         tray: None,
@@ -3353,6 +3667,8 @@ fn main() {
     ui.on_submit(|text| with_app(|a| a.submit(text.to_string())));
     ui.on_stop(|| with_app(|a| a.stop()));
     ui.on_quick_action(|i| with_app(|a| a.quick_action(i.max(0) as usize)));
+    ui.on_next_clicked(|q| with_app(|a| a.ask_next(q.to_string())));
+    ui.on_translate_answer(|| with_app(|a| a.translate_answer()));
     ui.on_retry(|| with_app(|a| a.retry()));
     ui.on_copy_answer(|| with_app(|a| a.copy_answer()));
     ui.on_toggle_select(|| with_app(|a| a.toggle_select()));
@@ -3375,6 +3691,8 @@ fn main() {
     ui.on_history_selected(|i| with_app(|a| a.history_selected(i.max(0) as usize)));
     ui.on_clear_history(|| with_app(|a| a.clear_history()));
     ui.on_toggle_settings(|| with_app(|a| a.toggle_settings()));
+    ui.on_mode_picked(|i| with_app(|a| a.pick_mode(i)));
+    ui.on_mode_save_own(|| with_app(|a| a.save_own_mode()));
     ui.on_toggle_pin(|| {
         with_app(|a| {
             a.pinned = !a.pinned;
@@ -3586,4 +3904,18 @@ fn main() {
     }
 
     slint::run_event_loop_until_quit().expect("event loop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_title;
+
+    #[test]
+    fn window_captions_lose_the_program_name() {
+        assert_eq!(short_title("Тестовая статья про Канберру: [InPrivate]: Microsoft\u{200b} Edge"), "Тестовая статья про Канберру");
+        assert_eq!(short_title("Статья — Личный: Microsoft Edge"), "Статья");
+        assert_eq!(short_title("notes.txt - Notepad"), "notes.txt");
+        assert_eq!(short_title("Задание 3: уравнения"), "Задание 3: уравнения");
+        assert_eq!(short_title("Урок — Google Chrome"), "Урок");
+    }
 }

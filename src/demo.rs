@@ -6,18 +6,13 @@ use slint::{ComponentHandle, Timer};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const ANSWER: &str = r#"**Ответ: x = 5 и x = −1**
+const ANSWER: &str = r#"Корни уравнения: **x = 5** и **x = −1**.
 
 $$D = b^2 - 4ac = 36$$
 
 1. Найдём дискриминант: $D = 36$.
 2. Вычислим корни: $x = \frac{4 \pm 6}{2}$.
-
-```python
-D = 36
-x1 = 5
-x2 = -1
-```"#;
+<<<NEXT>>> Объясни, что такое дискриминант | Дай похожее уравнение | Проверь подстановкой"#;
 
 fn answer(q: &str, text: &str, open: bool) -> Answer {
     Answer {
@@ -333,6 +328,171 @@ pub fn run(out: PathBuf) {
         }));
         at(700, shot("7-overlay.png"));
         at(100, Box::new(|| with_app(|a| a.show_window())));
+    }
+    if want("10") {
+        // modes: "Для тестов" from the title bar, the list of modes, "Свой" saved on first pick
+        let o = out.clone();
+        at(300, Box::new(|| {
+            with_app(|a| {
+                a.new_chat();
+                a.pick_mode(1);
+            })
+        }));
+        at(500, shot("10-test-mode.png"));
+        at(100, Box::new(|| with_app(|a| a.ui().set_demo_mode_menu(true))));
+        at(500, shot("10-menu.png"));
+        at(100, Box::new(move || {
+            with_app(|a| {
+                a.ui().set_demo_mode_menu(false);
+                let mut log = format!("test: overlay={} opacity={} index={}
+", a.cfg.overlay_mode, a.cfg.opacity(), a.cfg.mode_index());
+                a.cfg.text_scale = Some(115);
+                a.pick_mode(2); // nothing saved yet: saves the current look
+                log += &format!("own saved: {:?} index={}
+", a.cfg.own_mode, a.cfg.mode_index());
+                a.pick_mode(0);
+                log += &format!("everyday: overlay={} opacity={} index={}
+", a.cfg.overlay_mode, a.cfg.opacity(), a.cfg.mode_index());
+                a.pick_mode(2);
+                log += &format!("own again: overlay={} opacity={} scale={} index={}
+", a.cfg.overlay_mode, a.cfg.opacity(), a.cfg.text_scale(), a.cfg.mode_index());
+                let _ = std::fs::write(o.join("10-modes.txt"), log);
+                a.pick_mode(0);
+                a.cfg.text_scale = Some(100);
+            })
+        }));
+        at(300, Box::new(|| with_app(|a| a.ui().set_demo_mode_menu(false))));
+    }
+    if want("8") {
+        // the area picker with its panel over a test picture (NORTEX_DEMO_IMAGE), and the
+        // Windows text recogniser on the selected part; nothing of the real screen or clipboard
+        let o = out.clone();
+        at(300, Box::new(move || {
+            let Ok(path) = std::env::var("NORTEX_DEMO_IMAGE") else { return };
+            let Ok(img) = image::open(&path) else { return };
+            let img = img.to_rgba8();
+            let (w, h) = img.dimensions();
+            let px = img.into_raw();
+            // what "Копировать текст" would put in the clipboard: the upper half of the picture
+            let (cw, ch, cpx) = crate::clip::crop_rgba(w, h, &px, [0.0, 0.0, 1.0, 0.5]);
+            let found = crate::ocr::recognize(cw, ch, &cpx);
+            let _ = std::fs::write(o.join("8-ocr.txt"), format!("{found:?}"));
+            with_app(|a| {
+                a.shot_auto = true;
+                let my = a.snip_token.load(std::sync::atomic::Ordering::SeqCst);
+                a.open_picker(Some((0, 0, w, h, px)), my, false);
+                if let Some(p) = &a.picker {
+                    let s = p.window().scale_factor();
+                    let (lw, lh) = (w as f32 / s, h as f32 / s);
+                    p.invoke_demo_select(lw * 0.15, lh * 0.2, lw * 0.5, lh * 0.3);
+                }
+            });
+        }));
+        // the bottom right corner is grabbed and pulled down to the right
+        at(600, Box::new(|| {
+            with_app(|a| {
+                use slint::platform::{PointerEventButton, WindowEvent};
+                use slint::LogicalPosition;
+                let Some(p) = &a.picker else { return };
+                let s = p.window().scale_factor();
+                let size = p.window().size();
+                let (lw, lh) = (size.width as f32 / s, size.height as f32 / s);
+                let from = LogicalPosition::new(lw * 0.65, lh * 0.5);
+                let to = LogicalPosition::new(lw * 0.8, lh * 0.55);
+                // the window's scale settles after it is shown: the selection is set again in today's units
+                p.invoke_demo_select(lw * 0.15, lh * 0.2, lw * 0.5, lh * 0.3);
+                let w = p.window();
+                w.dispatch_event(WindowEvent::PointerMoved { position: from });
+                crate::log_err(&format!("demo: corner under the pointer = {}", p.get_demo_corner()));
+                w.dispatch_event(WindowEvent::PointerPressed { position: from, button: PointerEventButton::Left });
+                w.dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new((from.x + to.x) / 2.0, (from.y + to.y) / 2.0) });
+                w.dispatch_event(WindowEvent::PointerMoved { position: to });
+                w.dispatch_event(WindowEvent::PointerReleased { position: to, button: PointerEventButton::Left });
+            })
+        }));
+        let o = out.clone();
+        at(600, Box::new(move || {
+            with_app(|a| {
+                if let Some(p) = &a.picker {
+                    if let Ok(buf) = p.window().take_snapshot() {
+                        if let Some(img) = image::RgbaImage::from_raw(buf.width(), buf.height(), buf.as_bytes().to_vec()) {
+                            let _ = img.save(o.join("8-snip-panel.png"));
+                        }
+                    }
+                }
+                // "Перевести" on the selection: the question goes out with the picture
+                a.picker_act(1, String::new(), [0.15, 0.2, 0.5, 0.3]);
+            })
+        }));
+        at(2500, shot("8-translate-answer.png"));
+        // a typed question about a whole-picture selection
+        at(100, Box::new(|| {
+            with_app(|a| {
+                let Ok(path) = std::env::var("NORTEX_DEMO_IMAGE") else { return };
+                let Ok(img) = image::open(&path) else { return };
+                let img = img.to_rgba8();
+                let (w, h) = img.dimensions();
+                a.shot_auto = true;
+                let my = a.snip_token.load(std::sync::atomic::Ordering::SeqCst);
+                a.open_picker(Some((0, 0, w, h, img.into_raw())), my, false);
+                a.picker_act(0, "Какой вариант верный?".into(), [0.0, 0.0, 1.0, 0.5]);
+            })
+        }));
+        at(2500, shot("8-ask-answer.png"));
+    }
+    if want("9") {
+        // "Спросить про всё окно" on a test window (NORTEX_DEMO_HWND): its text to 9-window.txt,
+        // then the chat with the field for the question
+        let o = out.clone();
+        at(300, Box::new(move || {
+            let Some(h) = std::env::var("NORTEX_DEMO_HWND").ok().and_then(|v| v.parse::<isize>().ok()) else { return };
+            // only a test window is read: its caption must carry the word given in NORTEX_DEMO_TITLE
+            let need = std::env::var("NORTEX_DEMO_TITLE").unwrap_or_default();
+            if need.is_empty() || !crate::wintext::title(h).contains(&need) {
+                let _ = std::fs::write(o.join("9-window.txt"), "not a test window: skipped");
+                return;
+            }
+            let t0 = std::time::Instant::now();
+            let text = crate::wintext::read(h);
+            let title = crate::wintext::title(h);
+            let _ = std::fs::write(o.join("9-window.txt"), format!("title: {title}\nms: {}\nchars: {}\n\n{text}", t0.elapsed().as_millis(), text.chars().count()));
+            with_app(|a| {
+                let my = a.snip_token.load(std::sync::atomic::Ordering::SeqCst);
+                a.window_text_ready(title, text, my);
+            });
+        }));
+        at(700, shot("9-window-composer.png"));
+        // Enter with an empty field: "retell briefly"
+        at(100, Box::new(|| with_app(|a| a.submit(String::new()))));
+        at(2500, shot("9-window-answer.png"));
+        // the area picker with the "whole window" button in its hint
+        let o = out.clone();
+        at(100, Box::new(move || {
+            let Ok(path) = std::env::var("NORTEX_DEMO_IMAGE") else { return };
+            let Ok(img) = image::open(&path) else { return };
+            let img = img.to_rgba8();
+            let (w, h) = img.dimensions();
+            with_app(|a| {
+                a.shot_auto = true;
+                a.win_target = Some((0, "Тестовая статья про Канберру — Google Chrome".into()));
+                let my = a.snip_token.load(std::sync::atomic::Ordering::SeqCst);
+                a.open_picker(Some((0, 0, w, h, img.into_raw())), my, false);
+            });
+            let o = o.clone();
+            Timer::single_shot(Duration::from_millis(700), move || {
+                with_app(|a| {
+                    if let Some(p) = &a.picker {
+                        if let Ok(buf) = p.window().take_snapshot() {
+                            if let Some(img) = image::RgbaImage::from_raw(buf.width(), buf.height(), buf.as_bytes().to_vec()) {
+                                let _ = img.save(o.join("9-picker-window-button.png"));
+                            }
+                        }
+                    }
+                    a.picker_closed(None);
+                })
+            });
+        }));
+        at(1200, Box::new(|| {}));
     }
     at(500, Box::new(|| {
         let _ = slint::quit_event_loop();

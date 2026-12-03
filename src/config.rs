@@ -177,6 +177,53 @@ pub struct Config {
     pub custom_name: String,
     /// The question goes to another service when the chosen one cannot answer; None = on.
     pub auto_switch: Option<bool>,
+    /// "Свой режим": the look the user saved to switch back to in one click.
+    pub own_mode: Option<ModeSet>,
+}
+
+/// What a mode ("Повседневный", "Для тестов", "Свой") sets.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct ModeSet {
+    pub overlay_mode: bool,
+    pub opacity: f32,
+    pub overlay_font: u32,
+    pub text_scale: u32,
+    pub theme: String,
+}
+
+/// "Для тестов": answers in the small window on top, the main window see-through, short answers.
+pub const TEST_OPACITY: f32 = 0.4;
+
+impl Config {
+    /// The current look as a mode.
+    pub fn mode_set(&self) -> ModeSet {
+        ModeSet {
+            overlay_mode: self.overlay_mode,
+            opacity: self.opacity(),
+            overlay_font: self.overlay_font(),
+            text_scale: self.text_scale(),
+            theme: self.theme_mode().to_string(),
+        }
+    }
+
+    /// 0 "Повседневный", 1 "Для тестов", 2 "Свой", -1 none of them (changed by hand).
+    pub fn mode_index(&self) -> i32 {
+        let close = |a: f32, b: f32| (a - b).abs() < 0.005;
+        // the own mode first: it pins more settings, so it is the more exact match
+        if let Some(m) = &self.own_mode {
+            if m.overlay_mode == self.overlay_mode && close(m.opacity, self.opacity()) && m.overlay_font == self.overlay_font() && m.text_scale == self.text_scale() && m.theme == self.theme_mode() {
+                return 2;
+            }
+        }
+        if !self.overlay_mode && close(self.opacity(), 1.0) {
+            0
+        } else if self.overlay_mode && close(self.opacity(), TEST_OPACITY) {
+            1
+        } else {
+            -1
+        }
+    }
 }
 
 /// A service a question can be sent to.

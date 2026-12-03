@@ -47,9 +47,12 @@ Both update themselves. If Windows SmartScreen warns about an unknown publisher,
 
 ## Features
 
-- **One key for everything.** Alt+W works out what to ask: the selected text, or, if nothing is selected, an area of the screen you circle. The answer comes at once.
+- **One key for everything.** Alt+W works out what to ask: the selected text, or, if nothing is selected, the screen dims slightly: circle what you need and choose Ask, Translate or Copy text. A click without a selection takes the whole screen.
+- **Text from a picture.** Copy text recognizes the text in the circled area right on your computer, without the internet.
+- **Whole window.** The Whole window button asks about the entire window, even the part off the screen (a long page, a document). An empty Enter gives a short summary.
 - **Voice.** Hold F8, say your question, let go. With the window open the text goes into the input field; with it closed it is asked right away.
-- **One-click follow-ups.** Under the answer: Explain, Shorter, Translate and Another answer. You can set your own buttons.
+- **Modes in one click.** In the top bar of the window: Everyday (normal window, detailed answers), For tests (a short answer in a small window on top of everything, opacity 40 %) and Own, which keeps your theme, text size, opacity and On top setting.
+- **Straight to the point.** The answer itself comes first, highlighted. Below it are suggestions of what to ask next: click one and it is asked. Under the answer: Translate (Russian ↔ English) and Copy.
 - **No dead end at the limit.** If Groq runs out of its limit and you also have a Gemini key, the same question goes to Gemini by itself.
 - **Conversation and history.** Ask a follow-up question. The history is encrypted and can be reopened and continued.
 - **Files and pictures.** The paperclip attaches text files, Ctrl+V pastes a picture. Up to 4 screenshots per question (3 with Groq).
@@ -62,7 +65,7 @@ Change them in the settings: "Keys", and the rest under "Advanced" → "Keys".
 
 | Keys | Action |
 |------|--------|
-| **Alt+W** | Text selected: ask about it. Nothing selected: a screenshot of an area. The answer comes at once |
+| **Alt+W** | Text selected: ask about it. Nothing selected: circle an area of the screen (a click takes the whole screen) |
 | **Alt+Shift+W** | The same, but you can add a note before sending: what exactly to ask |
 | **Alt+E** | Open or hide the chat. A recent conversation (up to 15 minutes) goes on |
 | **F8** (hold) | Voice: speak while you hold the key |
@@ -92,7 +95,7 @@ Use "Settings → Apps" in Windows for the installed version, or open "About" at
 
 - API keys, settings and history stay **on your computer only**, in `%APPDATA%\NortexAssist`.
 - The files are encrypted with AES-256-GCM. The encryption key is protected by Windows DPAPI.
-- Questions, text, screenshots and files are sent **only to the AI service you chose** (Google Gemini or Groq). If Groq hits its limit and you have a Gemini key, that question goes to Gemini, with a note under the answer.
+- Questions, text, screenshots and files are sent **only to the AI service you chose** (Google Gemini or Groq). If Groq hits its limit and you have a Gemini key, that question goes to Gemini.
 - **Voice** is recorded in memory only and never saved to disk. It is sent for recognition to Groq (Whisper) if you have a Groq key, otherwise to Gemini. The log keeps only service numbers (loudness, recognition confidence), no sound and no text.
 - The app checks GitHub for updates. You can turn this off under "Advanced" → "Program" → "Updates".
 - Screenshots are never saved to disk. The history keeps only questions and answers.

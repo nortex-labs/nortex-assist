@@ -394,8 +394,8 @@ msgstr "Let go to send"
 msgid "Nortex Assist — снимок области"
 msgstr "Nortex Assist — area capture"
 
-msgid "Выдели область мышью   ·   клик — весь экран   ·   Esc — отмена"
-msgstr "Select an area with the mouse   ·   click — whole screen   ·   Esc — cancel"
+msgid "Выдели, о чём спросить   ·   клик — весь экран   ·   Esc — отмена"
+msgstr "Select what to ask about   ·   click — whole screen   ·   Esc — cancel"
 
 msgid "Сменить сочетание клавиш"
 msgstr "Change the key combination"
@@ -440,3 +440,78 @@ msgstr "Spare AI"
 
 msgid "Если выбранная нейросеть упёрлась в лимит, перегружена или выдала ошибку,\nтот же вопрос сразу уйдёт в следующую, к которой есть ключ.\nПорядок: Groq → Gemini → своя"
 msgstr "If the chosen AI hit its limit, is overloaded or gave an error,\nthe same question goes straight to the next one that has a key.\nOrder: Groq → Gemini → own"
+
+msgid "Спроси про это или просто нажми Enter"
+msgstr "Ask about it or just press Enter"
+
+msgid "Спросить"
+msgstr "Ask"
+
+msgid "Перевести"
+msgstr "Translate"
+
+msgid "Копировать текст"
+msgstr "Copy text"
+
+msgid "Всё окно «{}»"
+msgstr "Whole window “{}”"
+
+msgid "Вернуть встроенный промпт"
+msgstr "Back to the built-in prompt"
+
+msgid "Повседневный"
+msgstr "Everyday"
+
+msgid "Для тестов"
+msgstr "For tests"
+
+msgid "Свой"
+msgstr "Own"
+
+msgid "обычные подробные ответы"
+msgstr "normal detailed answers"
+
+msgid "поверх окон, 40 %, коротко"
+msgstr "on top, 40 %, short"
+
+msgid "нажми — запомню текущий вид"
+msgstr "click to save the current look"
+
+msgid "Свой вид"
+msgstr "Custom look"
+
+msgid "Режим: переключить в один клик"
+msgstr "Mode: switch in one click"
+
+msgid "Запомнить текущий вид как «Свой»"
+msgstr "Save the current look as Own"
+
+msgid "Запомнить текущий вид"
+msgstr "Save the current look"
+
+msgid "Обычное окно и подробные ответы"
+msgstr "Normal window and detailed answers"
+
+msgid "Ответ в маленьком окне поверх всего,\nпрозрачность 40 %, ответы короткие"
+msgstr "The answer in a small window on top of everything,\nopacity 40 %, short answers"
+
+msgid "Твой сохранённый вид"
+msgstr "Your saved look"
+
+msgid "Настрой вид и нажми «Запомнить как «Свой»»"
+msgstr "Set up the look and click Save as Own"
+
+msgid "Ответ — в маленьком окне поверх всего, коротко"
+msgstr "The answer in a small window on top, short"
+
+msgid "Обычное окно, подробные ответы"
+msgstr "Normal window, detailed answers"
+
+msgid "Вид изменён вручную"
+msgstr "Look changed by hand"
+
+msgid "Запомнить как «Свой»"
+msgstr "Save as Own"
+
+msgid "Сохранить текущие тему, размер текста,\nпрозрачность и «Поверх окон» как режим «Свой»"
+msgstr "Save the current theme, text size,\nopacity and On top as the Own mode"

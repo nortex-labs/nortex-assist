@@ -33,6 +33,20 @@ const fn f(ru: &'static str, en: &'static str) -> Item {
 
 pub const VERSIONS: &[Version] = &[
     Version {
+        version: "1.5.0",
+        date: (3, 12),
+        items: &[
+            n("Режимы «Повседневный», «Для тестов» и «Свой» — переключаются в один клик в верхней полосе окна. «Для тестов»: ответ в маленьком окне поверх всего, прозрачность 40 %, ответы короткие. «Свой» запоминает ваш вид.", "Everyday, For tests and Own modes, switched in one click in the top bar of the window. For tests: the answer in a small window on top of everything, opacity 40 %, short answers. Own keeps your look."),
+            n("Alt+W без выделения: экран слегка затемняется — обведите мышью нужное (углы можно тянуть) и выберите «Спросить», «Перевести» или «Копировать текст». Клик без выделения — весь экран.", "Alt+W with nothing selected: the screen dims slightly. Circle what you need with the mouse (the corners can be dragged) and choose Ask, Translate or Copy text. A click without a selection takes the whole screen."),
+            n("«Копировать текст» достаёт текст с картинки прямо на компьютере, без интернета.", "Copy text reads the text from the picture right on your computer, without the internet."),
+            n("«Всё окно» — вопрос по всему окну, даже по тому, что не видно на экране: длинная страница в браузере или документ. Пустой Enter — коротко перескажу.", "Whole window: ask about the entire window, even the part that is off the screen, such as a long web page or a document. An empty Enter gives a short summary."),
+            n("Под ответом — подсказки, что спросить дальше: нажмите, и вопрос задан.", "Under the answer there are suggestions of what to ask next: click one and the question is asked."),
+            b("Сам ответ — первой строкой и выделен цветом, подробности — ниже.", "The answer itself comes first and is highlighted; details follow."),
+            b("Проще: под ответом только «Перевести» и «Копировать», в пустом окне — одна подсказка, в простых настройках — нейросеть, клавиши, тема и размер текста. Остальное — в «Расширенных».", "Simpler: under the answer only Translate and Copy, one hint in the empty window, and the simple settings keep only the AI, keys, theme and text size. Everything else is in Advanced."),
+            b("Настройки «Как отвечать» больше нет: ответ сам становится коротким или подробным по вопросу.", "The answer style setting is gone: the answer is short or detailed depending on the question."),
+        ],
+    },
+    Version {
         version: "1.4.1",
         date: (29, 11),
         items: &[
