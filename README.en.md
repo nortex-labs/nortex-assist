@@ -71,6 +71,10 @@ Change them in the settings: "Keys", and the rest under "Advanced" → "Keys".
 | **F8** (hold) | Voice: speak while you hold the key |
 | **Alt+S** | Repeat the last request, for example after a network error |
 
+<p align="center">
+  <img src="docs/images/screenshot-snip-en.png" width="760" alt="Alt+W with nothing selected: a circled test question and the panel with Ask, Translate and Copy text">
+</p>
+
 **Separate keys.** If you prefer the old way, choose "Advanced" → "Keys" → "Mode" → "Separate": Alt+Q asks about the selected text, Alt+W takes a screenshot, Alt+E opens the chat, Alt+S repeats, F8 is voice. Users who updated from 1.3 stay in this mode until they switch.
 
 In the window: **Esc** hides it and stops the answer, **Enter** sends, **Shift+Enter** starts a new line, **Ctrl+V** pastes a picture, the **microphone** button records (click, speak, click again), the **pin** keeps the window open.
