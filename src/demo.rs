@@ -14,6 +14,23 @@ $$D = b^2 - 4ac = 36$$
 2. Вычислим корни: $x = \frac{4 \pm 6}{2}$.
 <<<NEXT>>> Объясни, что такое дискриминант | Дай похожее уравнение | Проверь подстановкой"#;
 
+const ANSWER_EN: &str = r#"The roots are **x = 5** and **x = −1**.
+
+$$D = b^2 - 4ac = 36$$
+
+1. Find the discriminant: $D = 36$.
+2. Find the roots: $x = \frac{4 \pm 6}{2}$.
+<<<NEXT>>> What is a discriminant? | Give me a similar equation | Check by substitution"#;
+
+/// The sample question and answer in the interface language.
+fn sample() -> (&'static str, &'static str) {
+    if crate::i18n::is_en() {
+        ("Solve x² − 4x − 5 = 0", ANSWER_EN)
+    } else {
+        ("Реши x² − 4x − 5 = 0", ANSWER)
+    }
+}
+
 fn answer(q: &str, text: &str, open: bool) -> Answer {
     Answer {
         text: text.into(),
@@ -185,7 +202,8 @@ pub fn run(out: PathBuf) {
         at(300, Box::new(|| {
             with_app(|a| {
                 a.new_chat();
-                a.turns.push(answer("Реши x² − 4x − 5 = 0", ANSWER, true));
+                let (q, t) = sample();
+                a.turns.push(answer(q, t, true));
                 a.composer = Some(Composer::FollowUp);
                 a.update_placeholder();
                 a.render();
@@ -294,7 +312,8 @@ pub fn run(out: PathBuf) {
                 a.cfg.theme = "light".into();
                 a.apply_theme();
                 a.new_chat();
-                a.turns.push(answer("Реши x² − 4x − 5 = 0", ANSWER, true));
+                let (q, t) = sample();
+                a.turns.push(answer(q, t, true));
                 a.composer = Some(Composer::FollowUp);
                 a.update_placeholder();
                 a.render();
