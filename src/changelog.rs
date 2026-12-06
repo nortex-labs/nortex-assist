@@ -33,6 +33,18 @@ const fn f(ru: &'static str, en: &'static str) -> Item {
 
 pub const VERSIONS: &[Version] = &[
     Version {
+        version: "1.5.2",
+        date: (6, 12),
+        items: &[
+            n("Кнопка «Новый чат» в верхней полосе окна (и Ctrl+N): начать разговор с чистого листа. Прошлый диалог остаётся в истории.", "A New chat button in the top bar of the window (and Ctrl+N): start the conversation from scratch. The previous dialog stays in the history."),
+            n("Нейросеть ChatGPT — через приложение Codex, по вашему аккаунту ChatGPT. Ключ не нужен, модели Luna, Sol и Astra.", "ChatGPT as an AI, through the Codex app with your ChatGPT account. No key needed; models Luna, Sol and Astra."),
+            n("Нейросеть Gemini 4 — через Antigravity CLI, по вашему аккаунту Google. Ключ не нужен, подходит и бесплатный аккаунт (лимит на неделю).", "Gemini 4 as an AI, through the Antigravity CLI with your Google account. No key needed; a free account works too (weekly limit)."),
+            n("Нейросеть Claude — через Claude Code, по вашей подписке. Модели Haiku, Sonnet и Opus.", "Claude as an AI, through Claude Code with your subscription. Models Haiku, Sonnet and Opus."),
+            n("Карточки ChatGPT, Gemini 4 и Claude сами проверяют, всё ли готово, и подсказывают, чего не хватает: установить программу, войти в аккаунт или подождать лимит.", "The ChatGPT, Gemini 4 and Claude cards check that everything is ready and tell you what is missing: install the program, sign in, or wait for the limit."),
+            b("Если выбранная нейросеть не ответила, вопрос уходит и в ChatGPT, Gemini 4 или Claude — когда их программы установлены.", "If the chosen AI did not answer, the question can also go to ChatGPT, Gemini 4 or Claude when their programs are installed."),
+        ],
+    },
+    Version {
         version: "1.5.0",
         date: (3, 12),
         items: &[

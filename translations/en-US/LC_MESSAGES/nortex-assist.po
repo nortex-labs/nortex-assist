@@ -515,3 +515,18 @@ msgstr "Save as Own"
 
 msgid "Сохранить текущие тему, размер текста,\nпрозрачность и «Поверх окон» как режим «Свой»"
 msgstr "Save the current theme, text size,\nopacity and On top as the Own mode"
+
+msgid "Нажми, потом нажми новое сочетание.\nEsc — отмена"
+msgstr "Click, then press the new shortcut.\nEsc to cancel"
+
+msgid "Новый чат (Ctrl+N).\nЭтот диалог останется в истории"
+msgstr "New chat (Ctrl+N).\nThis dialog stays in the history"
+
+msgid "Claude по подписке, через установленный Claude Code.\nКлюч не нужен"
+msgstr "Claude with your plan, through the installed Claude Code.\nNo key needed"
+
+msgid "ChatGPT по подписке, через приложение Codex.\nКлюч не нужен"
+msgstr "ChatGPT with your plan, through the Codex app.\nNo key needed"
+
+msgid "Gemini 4 по аккаунту Google, через Antigravity CLI.\nКлюч не нужен, лимит на неделю"
+msgstr "Gemini 4 with your Google account, through Antigravity CLI.\nNo key needed, weekly limit"

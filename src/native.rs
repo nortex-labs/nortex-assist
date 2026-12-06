@@ -396,7 +396,9 @@ pub fn acquire_single_instance() -> bool {
         return true;
     }
     unsafe {
-        #[cfg(feature = "test-copy")]
+        #[cfg(feature = "personal")]
+        let name = w!("Local\\NortexAssistPersonal");
+        #[cfg(all(feature = "test-copy", not(feature = "personal")))]
         let name = w!("Local\\NortexAssistTestCopy");
         #[cfg(not(feature = "test-copy"))]
         let name = w!("Local\\NortexAssistSingleton");
@@ -415,15 +417,26 @@ pub fn acquire_single_instance() -> bool {
     }
 }
 
+/// Personal copy: whether its autostart entry exists (the installer can add it).
+#[cfg(feature = "personal")]
+pub fn autostart_on() -> bool {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        .and_then(|k| k.get_value::<String, _>("NortexAssistPersonal"))
+        .is_ok()
+}
+
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
     // the test copy must not touch the autostart entry of the installed program
-    if cfg!(feature = "test-copy") {
+    // (the personal copy has an entry of its own)
+    if cfg!(all(feature = "test-copy", not(feature = "personal"))) {
         let _ = enabled;
         return Ok(());
     }
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
     const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-    const NAME: &str = "NortexAssist";
+    const NAME: &str = if cfg!(feature = "personal") { "NortexAssistPersonal" } else { "NortexAssist" };
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN).map_err(|e| e.to_string())?;
     if enabled {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;

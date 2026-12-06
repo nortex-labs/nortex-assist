@@ -281,6 +281,7 @@ pub fn explain_for(cfg: &Config, p: Provider, msg: &str) -> String {
     match p {
         Provider::Groq => explain_error(true, msg),
         Provider::Gemini => explain_error(false, msg),
+        Provider::Claude | Provider::Codex | Provider::Agy => explain_cli(&cfg.name_of(p), msg).unwrap_or_else(|| explain_other(&cfg.name_of(p), msg)),
         _ => explain_other(&cfg.name_of(p), msg),
     }
 }
@@ -450,6 +451,9 @@ fn ask_one(cfg: &Config, p: Provider, req: &Request, patient: bool, started: &Ce
     for attempt in 1.. {
         let res = match p {
             Provider::Gemini => gemini_once(cfg, req, think, cb, cancel),
+            Provider::Claude => claude_cli_once(cfg, req, cfg.claude_model(), think, cb, cancel),
+            Provider::Codex => codex_once(cfg, req, think, cb, cancel),
+            Provider::Agy => agy_once(cfg, req, cb, cancel),
             _ => chat_once(cfg, p, req, cap, think, cb, cancel),
         };
         let e = match res {
@@ -527,6 +531,9 @@ pub fn check_key(p: Provider, key: &str, model: &str) -> Result<String, String> 
             }
         }
         Provider::Custom => Err(String::new()),
+        Provider::Claude => claude_cli_check().map(|_| crate::i18n::tr("Claude Code работает")),
+        Provider::Codex => codex_check().map(|_| crate::i18n::tr("Codex работает, вход в ChatGPT есть")),
+        Provider::Agy => agy_check(),
     }
 }
 
@@ -574,6 +581,9 @@ const SERVICES: [(&str, &str, &str); 10] = [
 /// Guesses the service by the look of the key, without sending it anywhere.
 pub fn detect_key(key: &str) -> KeyKind {
     let k = key.trim();
+    if CLAUDE_CLI_ON && (k.eq_ignore_ascii_case("claude") || k.eq_ignore_ascii_case("claude-code")) {
+        return KeyKind::Service("Claude Code", CLAUDE_CLI_URL);
+    }
     if k.starts_with("gsk_") {
         return KeyKind::Builtin(Provider::Groq);
     }
@@ -595,6 +605,9 @@ pub fn detect_key(key: &str) -> KeyKind {
 /// The name of a service by its address: a known one, a local program, else the site.
 pub fn name_for_url(url: &str) -> String {
     let u = url.trim().trim_end_matches('/').to_lowercase();
+    if u == CLAUDE_CLI_URL {
+        return "Claude Code".into();
+    }
     if let Some((_, name, _)) = SERVICES.iter().find(|(_, _, base)| base.to_lowercase() == u) {
         return name.to_string();
     }
@@ -613,6 +626,9 @@ pub fn name_for_url(url: &str) -> String {
 /// (newest first, free ones of OpenRouter first, no speech/picture/embedding models).
 pub fn custom_models(url: &str, key: &str) -> Result<Vec<String>, String> {
     let name = name_for_url(url);
+    if url.trim() == CLAUDE_CLI_URL {
+        return claude_cli_check();
+    }
     let list = model_list(url, key.trim()).map_err(|e| explain_other(&name, &e))?;
     let skip = Regex::new(r"(?i)embed|tts|whisper|dall-e|moderation|audio|realtime|transcri|imagen|image-gen|gpt-image|search|davinci|babbage|guard|rerank|speech|sora|-ocr").unwrap();
     // the service's own order is kept where it gives no dates (Claude lists the newest first)
@@ -740,6 +756,9 @@ fn chat_once(cfg: &Config, p: Provider, r: &Request, cap: Option<u32>, think: bo
     if base.is_empty() || model.is_empty() {
         return Err(crate::i18n::tr("У своей нейросети не указан адрес или модель. Открой настройки."));
     }
+    if base == CLAUDE_CLI_URL {
+        return claude_cli_once(cfg, r, &model, think, on_chunk, cancel);
+    }
     let groq = p == Provider::Groq;
     if groq && r.images.len() > 3 {
         return Err(crate::i18n::tr("Groq принимает не более трёх изображений за запрос."));
@@ -835,9 +854,569 @@ fn chat_once(cfg: &Config, p: Provider, r: &Request, cap: Option<u32>, think: bo
     Ok(answer)
 }
 
+// ---- Claude through the locally installed Claude Code (the user's own subscription) ----
+// The question goes to `claude -p` in the background. Also typed "claude" as the key of "Своя".
+
+const CLAUDE_CLI_ON: bool = crate::config::CLAUDE_ON;
+pub const CLAUDE_CLI_URL: &str = "claude-code://local";
+
+/// `name`.exe in one of the folders of PATH.
+fn in_path(name: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(format!("{name}.exe"))).find(|p| p.is_file())
+}
+
+fn claude_exe() -> Option<std::path::PathBuf> {
+    dirs::home_dir().map(|h| h.join(".local").join("bin").join("claude.exe")).filter(|p| p.is_file()).or_else(|| in_path("claude"))
+}
+
+fn claude_missing() -> String {
+    crate::i18n::tr("Claude Code не установлен. Установи его с сайта claude.com, потом в терминале набери claude и войди в свой аккаунт.")
+}
+
+fn claude_command() -> Result<std::process::Command, String> {
+    use std::os::windows::process::CommandExt;
+    let mut c = std::process::Command::new(claude_exe().ok_or_else(claude_missing)?);
+    // an empty folder: no project files or CLAUDE.md get into the question
+    let dir = std::env::temp_dir().join("nortex-claude");
+    let _ = std::fs::create_dir_all(&dir);
+    c.current_dir(dir).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    Ok(c)
+}
+
+/// Installed, signed in, and with a plan that lets Claude Code answer.
+fn claude_cli_check() -> Result<Vec<String>, String> {
+    let out = claude_command()?.arg("--version").output().map_err(|_| claude_missing())?;
+    if !out.status.success() {
+        return Err(crate::i18n::tr("Claude Code установлен, но не запускается. Переустанови его."));
+    }
+    // older versions have no "auth status": then only the question itself tells
+    if let Ok(out) = claude_command()?.args(["auth", "status"]).output() {
+        if let Ok(j) = serde_json::from_slice::<Value>(&out.stdout) {
+            if j["loggedIn"] == false {
+                return Err(crate::i18n::tr("Claude Code не вошёл в аккаунт. Открой терминал, набери claude и войди."));
+            }
+            let plan = j["subscriptionType"].as_str().unwrap_or("");
+            if j["authMethod"] == "claude.ai" && (plan.is_empty() || plan.eq_ignore_ascii_case("free")) {
+                return Err(crate::i18n::tr("Для Claude Code нужна подписка Claude Pro или Max. С бесплатным аккаунтом он не отвечает."));
+            }
+        }
+    }
+    Ok(vec!["haiku".into(), "sonnet".into(), "opus".into()])
+}
+
+/// The program of a card without a key is on this computer (a quick look, no running).
+pub fn cli_installed(p: Provider) -> bool {
+    match p {
+        Provider::Claude => claude_exe().is_some(),
+        // the search for Codex runs PowerShell: here only its result, once known
+        Provider::Codex => CODEX_EXE.lock().map(|e| e.is_some()).unwrap_or(false),
+        Provider::Agy => agy_exe().is_some(),
+        _ => true,
+    }
+}
+
+/// Looks for Codex in the background, so that the spare list knows about it without waiting.
+pub fn find_cli_programs() {
+    std::thread::spawn(|| {
+        let _ = codex_exe();
+    });
+}
+
+/// A failed question to Claude, ChatGPT or Gemini 4 in plain words: what to do about it.
+fn explain_cli(name: &str, msg: &str) -> Option<String> {
+    let n = [("name", name)];
+    let t = crate::i18n::trf;
+    if re_is(r"не установлен|не найден|not installed|not found", msg) {
+        return Some(msg.to_string());
+    }
+    if re_is(r"not logged in|log ?in again|please (run )?/?login|logged out|re-?authenticate|authentication|unauthori[sz]ed|\[401\]|token (has )?expired|sign in", msg) {
+        return Some(t("{name}: вход в аккаунт слетел. Открой эту программу и войди заново.", &n));
+    }
+    if re_is(r"usage limit|limit reached|hit your limit|weekly limit|quota|rate[_ ]limit|\[429\]|too many requests|RESOURCE_EXHAUSTED", msg) {
+        return Some(t("{name}: лимит по подписке закончился. Подожди или выбери другую нейросеть.", &n));
+    }
+    if re_is(r"upgrade|not available on your plan|not included in your plan|requires a (paid|plus|pro)|subscription", msg) {
+        return Some(t("{name}: ваш тариф не даёт так пользоваться этой нейросетью. Нужна платная подписка.", &n));
+    }
+    None
+}
+
+/// The dialog so far goes in as text: the command line takes only user messages.
+fn claude_cli_text(r: &Request) -> String {
+    let mut s = String::new();
+    if !r.history.is_empty() {
+        s.push_str("Earlier in this conversation:\n\n");
+        for t in &r.history {
+            s.push_str(if t.model { "Assistant: " } else { "User: " });
+            s.push_str(&t.text);
+            s.push_str("\n\n");
+        }
+        s.push_str("Now the user asks:\n\n");
+    }
+    s.push_str(&image_question(r));
+    for prev in &r.rejected {
+        s.push_str(&format!("\n\nYou already answered this:\n{prev}\n\n{REJECT_NOTE}"));
+    }
+    s
+}
+
+fn claude_cli_once(cfg: &Config, r: &Request, model: &str, think: bool, on_chunk: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let detailed = wants_detail(cfg, r);
+    let simple = cfg.overlay_mode && !detailed;
+    let effort = if detailed && think { "medium" } else { "low" };
+    let mut content = vec![];
+    content.extend(r.images.iter().map(|i| json!({ "type": "image", "source": { "type": "base64", "media_type": mime_of(i), "data": i } })));
+    content.push(json!({ "type": "text", "text": claude_cli_text(r) }));
+    let line = json!({ "type": "user", "message": { "role": "user", "content": content } }).to_string();
+
+    let mut child = claude_command()?
+        .args(["-p", "--model", model, "--effort", effort, "--tools", "", "--safe-mode", "--no-session-persistence"])
+        .args(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
+        .arg("--system-prompt")
+        .arg(system_prompt(cfg, simple))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| claude_missing())?;
+    {
+        let mut stdin = child.stdin.take().ok_or("fetch failed: no stdin")?;
+        stdin.write_all(line.as_bytes()).and_then(|_| stdin.write_all(b"\n")).map_err(|e| format!("fetch failed: {e}"))?;
+    } // closing stdin ends the input: one question, one answer
+    let stdout = child.stdout.take().ok_or("fetch failed: no stdout")?;
+    let child = Arc::new(Mutex::new(child));
+    let done = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    {
+        let (child, done, timed_out) = (child.clone(), done.clone(), timed_out.clone());
+        let limit = timeout_for(detailed, simple) + Duration::from_secs(15); // + start of the program
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !done.load(Ordering::Relaxed) {
+                if start.elapsed() > limit {
+                    timed_out.store(true, Ordering::Relaxed);
+                    let _ = child.lock().map(|mut c| c.kill());
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+    }
+    let kill = || {
+        let _ = child.lock().map(|mut c| c.kill());
+    };
+
+    let (mut answer, mut error, mut finish) = (String::new(), None::<String>, String::new());
+    for l in BufReader::new(stdout).lines() {
+        if cancel() {
+            done.store(true, Ordering::Relaxed);
+            kill();
+            return Err(cancelled());
+        }
+        let Ok(l) = l else { break };
+        let Ok(j) = serde_json::from_str::<Value>(&l) else { continue };
+        match j["type"].as_str() {
+            Some("stream_event") => {
+                let e = &j["event"];
+                if e["type"] == "content_block_delta" && e["delta"]["type"] == "text_delta" {
+                    answer.push_str(e["delta"]["text"].as_str().unwrap_or(""));
+                    on_chunk(&answer);
+                }
+                if let Some(s) = e["delta"]["stop_reason"].as_str() {
+                    finish = s.to_string();
+                }
+            }
+            Some("result") => {
+                if j["is_error"].as_bool().unwrap_or(false) {
+                    let msg = j["result"].as_str().filter(|s| !s.is_empty()).or_else(|| j["subtype"].as_str()).unwrap_or("error").to_string();
+                    error = Some(match j["api_error_status"].as_u64() {
+                        Some(code) => format!("{msg} [{code}]"),
+                        None => msg,
+                    });
+                } else if answer.trim().is_empty() {
+                    answer = j["result"].as_str().unwrap_or("").to_string();
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    let _ = child.lock().map(|mut c| c.wait());
+    if timed_out.load(Ordering::Relaxed) {
+        return Err("timeout".into());
+    }
+    if let Some(e) = error {
+        return Err(e);
+    }
+    let mut answer = answer.trim().to_string();
+    if answer.is_empty() {
+        return Err(crate::i18n::trf("Пустой ответ от {name}.", &[("name", "Claude")]));
+    }
+    if finish == "max_tokens" {
+        answer.push_str(" …");
+    }
+    Ok(answer)
+}
+
+// ---- ChatGPT through Codex and Gemini 4 through the Antigravity CLI (owner's own accounts) ----
+// Same rules as Claude above: only in debug builds and the test copy, never in a release.
+
+/// An empty folder of its own for each program; pictures of the question are put there as files.
+fn cli_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(name);
+    if let Ok(list) = std::fs::read_dir(&dir) {
+        for e in list.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// The pictures of the question as files in `dir`: image-1.png, image-2.jpg...
+fn cli_images(dir: &std::path::Path, r: &Request) -> Vec<std::path::PathBuf> {
+    use base64::Engine;
+    let mut out = vec![];
+    for (i, b64) in r.images.iter().enumerate() {
+        let ext = match mime_of(b64) {
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            _ => "png",
+        };
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else { continue };
+        let p = dir.join(format!("image-{}.{ext}", i + 1));
+        if std::fs::write(&p, bytes).is_ok() {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn hidden(exe: &std::path::Path, dir: &std::path::Path) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut c = std::process::Command::new(exe);
+    c.current_dir(dir).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    c
+}
+
+/// Runs the program, writes `input` to it and hands each JSON line of its answer to `f`
+/// (true = enough). Stops it on cancel or after `limit`.
+fn cli_run(mut cmd: std::process::Command, input: &str, limit: Duration, cancel: &dyn Fn() -> bool, f: &mut dyn FnMut(&Value) -> bool) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("not found: {e}"))?;
+    {
+        let mut stdin = child.stdin.take().ok_or("fetch failed: no stdin")?;
+        stdin.write_all(input.as_bytes()).map_err(|e| format!("fetch failed: {e}"))?;
+    }
+    let stdout = child.stdout.take().ok_or("fetch failed: no stdout")?;
+    let child = Arc::new(Mutex::new(child));
+    let done = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    {
+        let (child, done, timed_out) = (child.clone(), done.clone(), timed_out.clone());
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !done.load(Ordering::Relaxed) {
+                if start.elapsed() > limit {
+                    timed_out.store(true, Ordering::Relaxed);
+                    let _ = child.lock().map(|mut c| c.kill());
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+    }
+    let mut res = Ok(());
+    for l in BufReader::new(stdout).lines() {
+        if cancel() {
+            let _ = child.lock().map(|mut c| c.kill());
+            res = Err(cancelled());
+            break;
+        }
+        let Ok(l) = l else { break };
+        let Ok(j) = serde_json::from_str::<Value>(&l) else { continue };
+        if f(&j) {
+            break;
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    {
+        let mut c = child.lock().map_err(|_| "fetch failed".to_string())?;
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    if timed_out.load(Ordering::Relaxed) {
+        return Err("timeout".into());
+    }
+    res
+}
+
+fn cli_question(cfg: &Config, r: &Request, simple: bool, pictures: &[std::path::PathBuf], how: &str) -> String {
+    let mut s = format!("{}\n\n", system_prompt(cfg, simple));
+    if !pictures.is_empty() {
+        let names: Vec<String> = pictures.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).collect();
+        s.push_str(&format!("{how} {}. Never mention file names or folders in the answer.\n\n", names.join(", ")));
+    }
+    s.push_str(&claude_cli_text(r));
+    s
+}
+
+/// Where Codex was found; not found is not remembered (it may be installed while the program runs).
+static CODEX_EXE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Codex comes inside the ChatGPT desktop app (a Store package); the copy in its own folder may be older.
+fn codex_exe() -> Option<std::path::PathBuf> {
+    if let Some(p) = CODEX_EXE.lock().ok().and_then(|e| e.clone()).filter(|p| p.is_file()) {
+        return Some(p);
+    }
+    let found = find_codex();
+    if let Ok(mut e) = CODEX_EXE.lock() {
+        *e = found.clone();
+    }
+    found
+}
+
+fn find_codex() -> Option<std::path::PathBuf> {
+    (|| {
+        use std::os::windows::process::CommandExt;
+        // a Store app has its data folder Packages\OpenAI.Codex_…: without it PowerShell is not started
+        let packaged = dirs::data_local_dir()
+            .and_then(|d| std::fs::read_dir(d.join("Packages")).ok())
+            .is_some_and(|mut l| l.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("OpenAI.Codex_"))));
+        let store = if !packaged { None } else { std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation"])
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| std::path::PathBuf::from(s).join("app").join("resources").join("codex.exe"))
+            .filter(|p| p.exists()) };
+        if store.is_some() {
+            return store;
+        }
+        let own = dirs::data_local_dir()?.join("OpenAI").join("Codex").join("bin");
+        let mut found: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(own)
+            .ok()?
+            .flatten()
+            .map(|e| e.path().join("codex.exe"))
+            .filter(|p| p.exists())
+            .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), p))
+            .collect();
+        found.sort();
+        found.pop().map(|(_, p)| p)
+    })()
+}
+
+fn codex_missing() -> String {
+    crate::i18n::tr("Не найдено приложение Codex. Установи Codex из Microsoft Store и войди своим аккаунтом ChatGPT.")
+}
+
+fn codex_check() -> Result<(), String> {
+    let exe = codex_exe().ok_or_else(codex_missing)?;
+    let out = hidden(&exe, &std::env::temp_dir()).args(["login", "status"]).output().map_err(|_| codex_missing())?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).to_lowercase();
+    if !out.status.success() || !text.contains("logged in") || text.contains("not logged in") {
+        return Err(crate::i18n::tr("Codex не вошёл в ChatGPT. Открой приложение Codex и войди."));
+    }
+    Ok(())
+}
+
+fn codex_once(cfg: &Config, r: &Request, think: bool, on_chunk: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<String, String> {
+    let exe = codex_exe().ok_or_else(codex_missing)?;
+    let detailed = wants_detail(cfg, r);
+    let simple = cfg.overlay_mode && !detailed;
+    let dir = cli_dir("nortex-codex");
+    let pictures = cli_images(&dir, r);
+    let question = cli_question(cfg, r, simple, &pictures, "The attached images are:");
+    let mut cmd = hidden(&exe, &dir);
+    cmd.args(["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules", "-s", "read-only"])
+        .arg("-C")
+        .arg(&dir)
+        .args(["-m", cfg.codex_model()])
+        .arg("-c")
+        .arg(format!("model_reasoning_effort=\"{}\"", if detailed && think { "medium" } else { "low" }));
+    for p in &pictures {
+        cmd.arg(format!("--image={}", p.display()));
+    }
+    cmd.arg("-");
+    let (mut answer, mut error) = (String::new(), None::<String>);
+    cli_run(cmd, &question, timeout_for(detailed, simple) + Duration::from_secs(20), cancel, &mut |j| {
+        match j["type"].as_str() {
+            Some("item.completed") if j["item"]["type"] == "agent_message" => {
+                answer = j["item"]["text"].as_str().unwrap_or("").to_string();
+                on_chunk(&answer);
+            }
+            Some("turn.failed") => {
+                error = Some(j["error"]["message"].as_str().unwrap_or("error").to_string());
+                return true;
+            }
+            Some("turn.completed") => return true,
+            _ => {}
+        }
+        false
+    })
+    .map_err(|e| if e.starts_with("not found") { codex_missing() } else { e })?;
+    if let Some(e) = error {
+        return Err(e);
+    }
+    let answer = answer.trim().to_string();
+    if answer.is_empty() {
+        return Err(crate::i18n::trf("Пустой ответ от {name}.", &[("name", "ChatGPT")]));
+    }
+    Ok(answer)
+}
+
+fn agy_exe() -> Option<std::path::PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("agy").join("bin").join("agy.exe")).filter(|p| p.is_file()).or_else(|| in_path("agy"))
+}
+
+fn agy_missing() -> String {
+    crate::i18n::tr("Не найден Antigravity CLI. Установи его с сайта antigravity.google, потом в терминале набери agy и войди через Google.")
+}
+
+/// Installed, signed in, and with some of the weekly limit left: "Gemini Models	Weekly Limit Remaining	96%	2026-12-12T23:27:43Z".
+fn agy_check() -> Result<String, String> {
+    let exe = agy_exe().ok_or_else(agy_missing)?;
+    let out = hidden(&exe, &std::env::temp_dir()).arg("usage").output().map_err(|_| agy_missing())?;
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let Some(line) = text.lines().find(|l| l.contains('%')) else {
+        return Err(crate::i18n::tr("Antigravity CLI не вошёл в аккаунт. Открой терминал, набери agy и войди через Google."));
+    };
+    let parts: Vec<&str> = line.split('\t').map(str::trim).collect();
+    let left: f32 = parts.iter().find_map(|p| p.strip_suffix('%')).and_then(|p| p.parse().ok()).unwrap_or(100.0);
+    if left <= 0.0 {
+        let date = parts.iter().find_map(|p| p.get(..10).filter(|d| d.len() == 10 && d.as_bytes()[4] == b'-')).map(|d| format!("{}.{}", &d[8..10], &d[5..7])).unwrap_or_default();
+        return Err(crate::i18n::trf("Недельный лимит Gemini 4 закончился. Снова можно будет {date}.", &[("date", &date)]));
+    }
+    Ok(crate::i18n::trf("Antigravity работает · осталось {p}% лимита на неделю", &[("p", &format!("{left:.0}"))]))
+}
+
+fn agy_once(cfg: &Config, r: &Request, on_chunk: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<String, String> {
+    let detailed = wants_detail(cfg, r);
+    let simple = cfg.overlay_mode && !detailed;
+    let dir = cli_dir("nortex-agy");
+    let pictures = cli_images(&dir, r);
+    let question = cli_question(cfg, r, simple, &pictures, "The user attached screenshots as files in the current folder; open each with your file tool before answering:");
+    let limit = timeout_for(detailed, simple) + Duration::from_secs(25); // + reading the pictures
+    let mut cmd = hidden(&agy_exe().ok_or_else(agy_missing)?, &dir);
+    cmd.args(["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--model", cfg.agy_model()])
+        .args(["--print-timeout", &format!("{}s", limit.as_secs()), "-p", ""]);
+    let input = format!("{}\n", json!({ "event": "user", "message": { "content": question } }));
+    let (mut answer, mut step, mut error, mut last) = (String::new(), -1i64, None::<String>, String::new());
+    cli_run(cmd, &input, limit + Duration::from_secs(5), cancel, &mut |j| {
+        match j["event"].as_str() {
+            Some("step_update") => {
+                let s = &j["step_update"];
+                if s["step_type"] == "agent_response" {
+                    // a new reply after a tool step ("I'll look at the picture") starts over
+                    let i = s["step_index"].as_i64().unwrap_or(0);
+                    if i != step {
+                        step = i;
+                        answer.clear();
+                    }
+                    if let Some(d) = s["text_delta"].as_str() {
+                        answer.push_str(d);
+                        on_chunk(&answer);
+                    }
+                }
+            }
+            Some("result") => {
+                let res = &j["result"];
+                if res["status"] == "SUCCESS" {
+                    last = res["response"].as_str().unwrap_or("").to_string();
+                } else {
+                    error = Some(res["error"].as_str().filter(|s| !s.is_empty()).or(res["status"].as_str()).unwrap_or("error").to_string());
+                }
+                return true;
+            }
+            _ => {}
+        }
+        false
+    })
+    .map_err(|e| if e.starts_with("not found") { agy_missing() } else { e })?;
+    if let Some(e) = error {
+        return Err(e);
+    }
+    let answer = if last.trim().is_empty() { answer } else { last };
+    let answer = answer.trim().to_string();
+    if answer.is_empty() {
+        return Err(crate::i18n::trf("Пустой ответ от {name}.", &[("name", "Gemini 4")]));
+    }
+    Ok(answer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Errors of the cards without a key become a hint of what to do.
+    #[test]
+    fn cli_errors() {
+        let e = |m: &str| explain_cli("Claude", m);
+        assert!(e("Invalid API key · Please run /login").unwrap().contains("войди заново"));
+        assert!(e("You've hit your limit · resets 5pm").unwrap().contains("лимит"));
+        assert!(e("ChatGPT usage limit reached [429]").unwrap().contains("лимит"));
+        assert!(e("Codex is not available on your plan, upgrade to Plus").unwrap().contains("тариф"));
+        assert_eq!(e("some odd failure"), None);
+    }
+
+    /// Live, read only: what the cards without a key say on this computer (no question is asked).
+    /// `cargo test cli_checks_live -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn cli_checks_live() {
+        for p in [Provider::Claude, Provider::Codex, Provider::Agy] {
+            println!("{p:?} installed={} check={:?}", cli_installed(p) || p == Provider::Codex, check_key(p, p.id(), ""));
+        }
+        println!("codex cached={}", cli_installed(Provider::Codex));
+    }
+
+    /// Live: ChatGPT (Codex) and Gemini 4 (Antigravity) answer a question with a picture.
+    /// `cargo test cli_live -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn other_cli_live() {
+        use base64::Engine;
+        let img = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../dev-tools/test-image.png")).unwrap();
+        let req = Request { text: "Реши задачу с картинки. Коротко.".into(), images: vec![base64::engine::general_purpose::STANDARD.encode(img)], ..Default::default() };
+        let cancel = || false;
+        for p in [Provider::Codex, Provider::Agy] {
+            let cfg = Config { provider: p.id().into(), auto_switch: Some(false), ..Default::default() };
+            assert!(check_key(p, cfg.key_of(p), "").is_ok(), "{p:?} check");
+            let t = std::time::Instant::now();
+            let chunks = Cell::new(0);
+            let a = ask_one(&cfg, p, &req, false, &Cell::new(false), &|_| chunks.set(chunks.get() + 1), &cancel).unwrap();
+            println!("{p:?} {:.1}s, {} chunks: {a}", t.elapsed().as_secs_f32(), chunks.get());
+            assert!(a.contains('5'), "{a}");
+        }
+    }
+
+    /// Live: the owner's Claude Code answers a question with a picture. `cargo test claude_cli -- --ignored`
+    #[test]
+    #[ignore]
+    fn claude_cli_live() {
+        use base64::Engine;
+        assert_eq!(detect_key("claude"), KeyKind::Service("Claude Code", CLAUDE_CLI_URL));
+        assert!(claude_cli_check().is_ok());
+        let cfg = Config { provider: "custom".into(), custom_key: "claude".into(), custom_url: CLAUDE_CLI_URL.into(), custom_model: "haiku".into(), auto_switch: Some(false), ..Default::default() };
+        let img = std::fs::read("../dev-tools/test-image.png").unwrap();
+        let req = Request { text: String::new(), images: vec![base64::engine::general_purpose::STANDARD.encode(img)], ..Default::default() };
+        let t = std::time::Instant::now();
+        let chunks = Cell::new(0);
+        let r = ask(&cfg, &req, &|_| chunks.set(chunks.get() + 1), &|| false).unwrap();
+        println!("{:.1} s, {} chunks:\n{}", t.elapsed().as_secs_f32(), chunks.get(), r.text);
+        assert!(chunks.get() > 1 && !r.text.is_empty());
+    }
 
     #[test]
     fn groq_wait() {

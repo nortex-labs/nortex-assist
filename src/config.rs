@@ -179,6 +179,12 @@ pub struct Config {
     pub auto_switch: Option<bool>,
     /// "Свой режим": the look the user saved to switch back to in one click.
     pub own_mode: Option<ModeSet>,
+    /// "Claude" card (test copy only): haiku, sonnet or opus through the local Claude Code.
+    pub claude_model: String,
+    /// "ChatGPT" card: a model of the local Codex, signed in with ChatGPT.
+    pub codex_model: String,
+    /// "Gemini 4" card: a model of the local Antigravity CLI.
+    pub agy_model: String,
 }
 
 /// What a mode ("Повседневный", "Для тестов", "Свой") sets.
@@ -232,10 +238,23 @@ pub enum Provider {
     Gemini,
     Groq,
     Custom,
+    /// The owner's Claude Code subscription, through the local `claude` program.
+    Claude,
+    /// The owner's ChatGPT account, through the Codex program.
+    Codex,
+    /// The owner's Google account, through the Antigravity CLI (agy).
+    Agy,
 }
 
+/// The cards without a key (Claude, ChatGPT, Gemini 4): on in every build since 1.5.2.
+/// Whether their programs are installed is checked when the card is picked.
+pub const CLAUDE_ON: bool = true;
+pub const CLAUDE_MODELS: [&str; 3] = ["haiku", "sonnet", "opus"];
+pub const CODEX_MODELS: [&str; 3] = ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra"];
+pub const AGY_MODELS: [&str; 3] = ["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high"];
+
 /// The order of the spare services when the chosen one cannot answer.
-pub const SWITCH_ORDER: [Provider; 3] = [Provider::Groq, Provider::Gemini, Provider::Custom];
+pub const SWITCH_ORDER: [Provider; 6] = [Provider::Groq, Provider::Gemini, Provider::Custom, Provider::Claude, Provider::Codex, Provider::Agy];
 
 impl Provider {
     pub fn id(self) -> &'static str {
@@ -243,12 +262,18 @@ impl Provider {
             Provider::Gemini => "gemini",
             Provider::Groq => "groq",
             Provider::Custom => "custom",
+            Provider::Claude => "claude",
+            Provider::Codex => "codex",
+            Provider::Agy => "agy",
         }
     }
     pub fn from_id(s: &str) -> Provider {
         match s {
             "groq" => Provider::Groq,
             "custom" => Provider::Custom,
+            "claude" if CLAUDE_ON => Provider::Claude,
+            "codex" if CLAUDE_ON => Provider::Codex,
+            "agy" if CLAUDE_ON => Provider::Agy,
             _ => Provider::Gemini,
         }
     }
@@ -258,12 +283,18 @@ impl Provider {
             Provider::Gemini => 0,
             Provider::Groq => 1,
             Provider::Custom => 2,
+            Provider::Claude => 3,
+            Provider::Codex => 4,
+            Provider::Agy => 5,
         }
     }
     pub fn from_index(i: usize) -> Provider {
         match i {
             1 => Provider::Groq,
             2 => Provider::Custom,
+            3 if CLAUDE_ON => Provider::Claude,
+            4 if CLAUDE_ON => Provider::Codex,
+            5 if CLAUDE_ON => Provider::Agy,
             _ => Provider::Gemini,
         }
     }
@@ -278,6 +309,10 @@ impl Config {
             Provider::Gemini => &self.gemini_key,
             Provider::Groq => &self.groq_key,
             Provider::Custom => &self.custom_key,
+            // no key: the subscription Claude Code is signed in with
+            Provider::Claude => if CLAUDE_ON { "claude" } else { "" },
+            Provider::Codex => if CLAUDE_ON { "codex" } else { "" },
+            Provider::Agy => if CLAUDE_ON { "agy" } else { "" },
         }
     }
     pub fn set_key_of(&mut self, p: Provider, k: String) {
@@ -285,6 +320,7 @@ impl Config {
             Provider::Gemini => self.gemini_key = k,
             Provider::Groq => self.groq_key = k,
             Provider::Custom => self.custom_key = k,
+            Provider::Claude | Provider::Codex | Provider::Agy => {}
         }
     }
     /// A key is there (and for an own service also its address and model).
@@ -298,7 +334,35 @@ impl Config {
             Provider::Groq => "Groq".into(),
             Provider::Custom if !self.custom_name.trim().is_empty() => self.custom_name.trim().to_string(),
             Provider::Custom => crate::i18n::tr("Своя нейросеть"),
+            Provider::Claude => "Claude".into(),
+            Provider::Codex => "ChatGPT".into(),
+            Provider::Agy => "Gemini 4".into(),
         }
+    }
+    pub fn claude_model(&self) -> &str {
+        let m = self.claude_model.trim();
+        if CLAUDE_MODELS.contains(&m) { m } else { CLAUDE_MODELS[0] }
+    }
+    pub fn codex_model(&self) -> &str {
+        let m = self.codex_model.trim();
+        if CODEX_MODELS.contains(&m) { m } else { CODEX_MODELS[0] }
+    }
+    pub fn agy_model(&self) -> &str {
+        let m = self.agy_model.trim();
+        if AGY_MODELS.contains(&m) { m } else { AGY_MODELS[1] }
+    }
+    /// The service is a program on this computer signed in with the owner's account (no key).
+    pub fn is_local_cli(p: Provider) -> bool {
+        matches!(p, Provider::Claude | Provider::Codex | Provider::Agy)
+    }
+    /// The models of a local program's card, and the chosen one's index.
+    pub fn cli_models(&self, p: Provider) -> (&'static [&'static str], usize) {
+        let (list, cur): (&'static [&'static str], &str) = match p {
+            Provider::Codex => (&CODEX_MODELS, self.codex_model()),
+            Provider::Agy => (&AGY_MODELS, self.agy_model()),
+            _ => (&CLAUDE_MODELS, self.claude_model()),
+        };
+        (list, list.iter().position(|m| *m == cur).unwrap_or(0))
     }
     pub fn auto_switch(&self) -> bool {
         self.auto_switch != Some(false)
@@ -309,7 +373,8 @@ impl Config {
             return Vec::new();
         }
         let main = self.provider();
-        SWITCH_ORDER.iter().copied().filter(|p| *p != main && self.usable(*p)).collect()
+        // a card without a key is a spare only when its program is on this computer
+        SWITCH_ORDER.iter().copied().filter(|p| *p != main && self.usable(*p) && crate::llm::cli_installed(*p)).collect()
     }
     pub fn hotkeys(&self) -> Hotkeys {
         self.hotkeys.clone().unwrap_or_default()
@@ -434,8 +499,28 @@ pub fn import_real_keys(cfg: &mut Config) {
 }
 
 pub fn data_dir() -> PathBuf {
+    // the personal copy: its own folder, on the first start a copy of the installed program's
+    // settings, keys and history (same Windows user, so the DPAPI-protected master.bin still opens)
+    #[cfg(feature = "personal")]
+    {
+        let d = dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("NortexAssistPersonal");
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            if !d.join("config.bin").exists() {
+                let _ = std::fs::create_dir_all(&d);
+                let real = real_data_dir();
+                for f in ["master.bin", "config.bin", "history.bin"] {
+                    if real.join(f).exists() {
+                        let _ = std::fs::copy(real.join(f), d.join(f));
+                    }
+                }
+            }
+        });
+        let _ = std::fs::create_dir_all(&d);
+        return d;
+    }
     // the test copy keeps its own settings and history next to its exe
-    #[cfg(feature = "test-copy")]
+    #[cfg(all(feature = "test-copy", not(feature = "personal")))]
     {
         let d = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("test-data"))).unwrap_or_else(|| PathBuf::from("test-data"));
         let _ = std::fs::create_dir_all(&d);

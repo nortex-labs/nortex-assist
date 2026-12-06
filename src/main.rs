@@ -1361,6 +1361,16 @@ impl App {
         self.render();
     }
 
+    /// "Новый чат" in the top bar (Ctrl+N): the dialog goes to the history, the field is empty.
+    fn new_chat_clicked(&mut self) {
+        if self.busy || self.voice.is_some() {
+            return;
+        }
+        self.new_chat();
+        self.show_composer("", Composer::Free, false);
+        self.focus_input_soon();
+    }
+
     // ---------- asking ----------
 
     fn submit(&mut self, extra: String) {
@@ -2653,6 +2663,7 @@ impl App {
         let ui = self.ui();
         ui.set_advanced(self.cfg.advanced);
         ui.set_provider_index(self.cfg.provider().index());
+        ui.set_claude_available(config::CLAUDE_ON);
         self.fill_models();
         ui.set_api_key("".into());
         self.update_key_ui();
@@ -2689,7 +2700,7 @@ impl App {
         ui.set_custom_v(v);
         ui.set_custom_text(config::hex_color(rgb).into());
         ui.set_custom_open(false);
-        ui.set_version_text(i18n::trf("Версия {v}", &[("v", update::VERSION)]).into());
+        ui.set_version_text(i18n::trf("Версия {v}", &[("v", update::SHOWN_VERSION)]).into());
         ui.set_settings_note("".into());
     }
 
@@ -2702,9 +2713,23 @@ impl App {
         llm::PRESETS.iter().position(|x| x.trim() == p).map(|i| i as i32).unwrap_or(-1)
     }
 
+    /// The model list of a card without a key (Claude, ChatGPT, Gemini 4).
+    fn fill_cli_models(&self) {
+        let ui = self.ui();
+        let p = self.cfg.provider();
+        let names: &[&str] = match p {
+            Provider::Codex => &["Luna · быстрая", "Sol · умная", "Astra · самая умная, медленнее"],
+            Provider::Agy => &["Hydrogen Low · быстрая", "Hydrogen Medium · обычная", "Hydrogen High · умнее, медленнее"],
+            _ => &["Haiku · самая быстрая", "Sonnet · умнее", "Opus · самая умная, медленнее"],
+        };
+        ui.set_cli_models(ModelRc::new(VecModel::from(names.iter().map(|n| SharedString::from(i18n::tr(n))).collect::<Vec<_>>())));
+        ui.set_cli_model_index(self.cfg.cli_models(p).1 as i32);
+    }
+
     fn update_key_ui(&mut self) {
         let ui = self.ui();
         let p = self.cfg.provider();
+        self.fill_cli_models();
         let saved = self.cfg.key_of(p).to_string();
         let placeholder = if !saved.is_empty() {
             i18n::tr("•••••••• ключ сохранён")
@@ -2712,11 +2737,12 @@ impl App {
             i18n::tr(match p {
                 Provider::Groq => "Вставь ключ Groq",
                 Provider::Custom => "Вставь ключ любой нейросети",
+                Provider::Claude | Provider::Codex | Provider::Agy => "Ключ не нужен",
                 Provider::Gemini => "Вставь ключ из Google AI Studio",
             })
         };
         ui.set_api_key_placeholder(placeholder.into());
-        ui.set_key_link_visible(p != Provider::Custom);
+        ui.set_key_link_visible(p != Provider::Custom && !config::Config::is_local_cli(p));
         ui.set_custom_name(self.cfg.custom_name.trim().into());
         if p == Provider::Custom {
             ui.set_custom_url(self.cfg.custom_url.clone().into());
@@ -2938,6 +2964,7 @@ impl App {
             let _ = slint::invoke_from_event_loop(move || {
                 with_app(|a| {
                     let (ok, text) = match res {
+                        Ok(t) if config::Config::is_local_cli(p) => (true, t),
                         Ok(_) => (true, i18n::tr("Ключ работает")),
                         Err(e) => (false, e),
                     };
@@ -3501,12 +3528,17 @@ fn main() {
         cfg.prompt.clear();
     }
     let mut news_pending = false;
+    llm::find_cli_programs();
     #[cfg(feature = "test-copy")]
     {
         if fresh {
             config::import_real_keys(&mut cfg);
         }
         cfg.no_update_check = true; // the test copy never updates itself
+    }
+    #[cfg(feature = "personal")]
+    {
+        cfg.autostart = native::autostart_on();
     }
     if fresh {
         // the very first start: language from Windows, the new key mode, nothing to tell about
@@ -3558,9 +3590,6 @@ fn main() {
     // English texts come from the bundled .po file; "" selects the Russian source texts
     let _ = slint::select_bundled_translation(if cfg.is_en() { "en-US" } else { "" });
     ui.set_lang_en(cfg.is_en());
-    if cfg!(feature = "test-copy") {
-        ui.set_app_title("Nortex Assist · тест".into());
-    }
     // files and folders dragged from Explorer into the window are attached like the paperclip ones
     ui.window().on_winit_window_event(|_, event| {
         if let slint::winit_030::winit::event::WindowEvent::DroppedFile(path) = event {
@@ -3688,6 +3717,7 @@ fn main() {
     });
     ui.on_remove_image(|i| with_app(|a| a.remove_image(i.max(0) as usize)));
     ui.on_toggle_history(|| with_app(|a| a.toggle_history()));
+    ui.on_new_chat(|| with_app(|a| a.new_chat_clicked()));
     ui.on_history_selected(|i| with_app(|a| a.history_selected(i.max(0) as usize)));
     ui.on_clear_history(|| with_app(|a| a.clear_history()));
     ui.on_toggle_settings(|| with_app(|a| a.toggle_settings()));
@@ -3722,6 +3752,22 @@ fn main() {
     ui.on_model_picked(|| with_app(|a| a.model_picked()));
     ui.on_custom_url_done(|| with_app(|a| a.custom_url_done()));
     ui.on_custom_model_picked(|| with_app(|a| a.custom_model_picked()));
+    ui.on_cli_model_picked(|i| {
+        with_app(|a| {
+            let p = a.cfg.provider();
+            let (list, _) = a.cfg.cli_models(p);
+            let m = list.get(i.max(0) as usize).copied().unwrap_or(list[0]).to_string();
+            let slot = match p {
+                Provider::Codex => &mut a.cfg.codex_model,
+                Provider::Agy => &mut a.cfg.agy_model,
+                _ => &mut a.cfg.claude_model,
+            };
+            if *slot != m {
+                *slot = m;
+                a.save_now();
+            }
+        })
+    });
     ui.on_auto_switch_changed(|| with_app(|a| a.auto_switch_changed()));
     ui.on_key_mode_picked(|smart| with_app(|a| a.set_key_mode(smart)));
     ui.on_offer_try(|| with_app(|a| a.offer_try()));
@@ -3794,7 +3840,7 @@ fn main() {
         a.update_placeholder();
         let ui = a.ui();
         ui.set_settings_dot(smart_offer);
-        ui.set_version_text(i18n::trf("Версия {v}", &[("v", update::VERSION)]).into());
+        ui.set_version_text(i18n::trf("Версия {v}", &[("v", update::SHOWN_VERSION)]).into());
         if a.news_pending {
             ui.set_news_strip(true);
             ui.set_update_text(i18n::trf("Обновлено до {v}", &[("v", update::VERSION)]).into());
@@ -3817,7 +3863,7 @@ fn main() {
             TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
                 .with_menu_on_left_click(false)
-                .with_tooltip(if cfg!(feature = "test-copy") { "Nortex Assist 1.4.0 — тестовая копия" } else { "Nortex Assist" })
+                .with_tooltip("Nortex Assist")
                 .with_icon(icon)
                 .build()
                 .map_err(|e| e.to_string())

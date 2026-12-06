@@ -1602,6 +1602,7 @@ export component MainWindow inherits Window {
     callback paste-image() -> bool;
     callback remove-image(int);
     callback toggle-history();
+    callback new-chat();
     callback history-selected(int);
     callback clear-history();
     callback toggle-settings();
@@ -1621,6 +1622,10 @@ export component MainWindow inherits Window {
     callback resize-move();
     // settings
     callback provider-picked(int);
+    in property <bool> claude-available;
+    in property <[string]> cli-models;
+    in-out property <int> cli-model-index;
+    callback cli-model-picked(int);
     callback key-edited(string);
     callback key-done();
     callback open-key-link();
@@ -1673,6 +1678,11 @@ export component MainWindow inherits Window {
         capture-key-pressed(e) => {
             if (root.composer-on && !root.settings-open && e.modifiers.control && (e.text == "v" || e.text == "V" || e.text == "м" || e.text == "М")) {
                 if (root.paste-image()) { return accept; }
+            }
+            // Ctrl+N (also on the Russian layout: Т): a new chat
+            if (e.modifiers.control && !e.modifiers.alt && (e.text == "n" || e.text == "N" || e.text == "т" || e.text == "Т") && root.feed.length > 0 && !root.busy && !root.panel-open) {
+                root.new-chat();
+                return accept;
             }
             return reject;
         }
@@ -1732,6 +1742,13 @@ export component MainWindow inherits Window {
                             active: root.pinned;
                             tip: root.pinned ? @tr("Окно закреплено и не прячется.\nНажми, чтобы открепить") : @tr("Закрепить окно: оно не будет прятаться,\nкогда кликаешь в другое место или жмёшь Esc");
                             clicked => { root.toggle-pin(); }
+                        }
+                        // only when there is a dialog to leave: the empty window is a new chat already
+                        if root.feed.length > 0 && !root.busy && !root.panel-open: IconButton {
+                            y: 3px;
+                            icon: @image-url("icons/l-newchat.svg");
+                            tip: @tr("Новый чат (Ctrl+N).\nЭтот диалог останется в истории");
+                            clicked => { root.new-chat(); }
                         }
                         IconButton {
                             y: 3px;
@@ -2311,16 +2328,57 @@ export component MainWindow inherits Window {
                                         clicked => { root.provider-picked(1); }
                                     }
                                 }
-                                ProviderCard {
-                                    title: @tr("Своя");
-                                    sub: root.custom-name != "" ? root.custom-name : @tr("Любой ключ");
-                                    tip: @tr("Ключ любой нейросети: OpenAI, Claude, OpenRouter, DeepSeek…\nПрограмма сама узнает сервис по ключу");
-                                    logo: @image-url("icons/custom.svg");
-                                    selected: root.provider-index == 2;
-                                    clicked => { root.provider-picked(2); }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    ProviderCard {
+                                        title: @tr("Своя");
+                                        sub: root.custom-name != "" ? root.custom-name : @tr("Любой ключ");
+                                        tip: @tr("Ключ любой нейросети: OpenAI, Claude, OpenRouter, DeepSeek…\nПрограмма сама узнает сервис по ключу");
+                                        logo: @image-url("icons/custom.svg");
+                                        selected: root.provider-index == 2;
+                                        clicked => { root.provider-picked(2); }
+                                    }
+                                    if root.claude-available: ProviderCard {
+                                        title: "Claude";
+                                        sub: "Claude Code";
+                                        tip: @tr("Claude по подписке, через установленный Claude Code.\nКлюч не нужен");
+                                        logo: @image-url("icons/claude.svg");
+                                        selected: root.provider-index == 3;
+                                        clicked => { root.provider-picked(3); }
+                                    }
+                                }
+                                if root.claude-available: HorizontalLayout {
+                                    spacing: 8px;
+                                    ProviderCard {
+                                        title: "ChatGPT";
+                                        sub: "Codex";
+                                        tip: @tr("ChatGPT по подписке, через приложение Codex.\nКлюч не нужен");
+                                        logo: @image-url("icons/chatgpt.svg");
+                                        selected: root.provider-index == 4;
+                                        clicked => { root.provider-picked(4); }
+                                    }
+                                    ProviderCard {
+                                        title: "Gemini 4";
+                                        sub: "Antigravity";
+                                        tip: @tr("Gemini 4 по аккаунту Google, через Antigravity CLI.\nКлюч не нужен, лимит на неделю");
+                                        logo: @image-url("icons/gemini.svg");
+                                        selected: root.provider-index == 5;
+                                        clicked => { root.provider-picked(5); }
+                                    }
                                 }
                             }
-                            HorizontalLayout {
+                            if root.provider-index >= 3: HorizontalLayout {
+                                spacing: 10px;
+                                Text { text: @tr("Модель"); color: Theme.fg; font-size: 12px; vertical-alignment: center; width: 46px; }
+                                Select {
+                                    horizontal-stretch: 1;
+                                    list-width: 250px;
+                                    model: root.cli-models;
+                                    current-index <=> root.cli-model-index;
+                                    selected => { root.cli-model-picked(root.cli-model-index); }
+                                }
+                            }
+                            if root.provider-index < 3: HorizontalLayout {
                                 spacing: 10px;
                                 Text { text: @tr("Ключ"); color: Theme.fg; font-size: 12px; vertical-alignment: center; width: 46px; }
                                 Field {

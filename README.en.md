@@ -99,7 +99,7 @@ Use "Settings → Apps" in Windows for the installed version, or open "About" at
 
 - API keys, settings and history stay **on your computer only**, in `%APPDATA%\NortexAssist`.
 - The files are encrypted with AES-256-GCM. The encryption key is protected by Windows DPAPI.
-- Questions, text, screenshots and files are sent **only to the AI service you chose** (Google Gemini or Groq). If Groq hits its limit and you have a Gemini key, that question goes to Gemini.
+- Questions, text, screenshots and files are sent **only to the AI service you chose**: Google Gemini, Groq, your own by key, or ChatGPT, Gemini 4 and Claude with your account through Codex, Antigravity CLI and Claude Code installed on your computer. With «Spare AI» on, if the chosen one does not answer, that question goes to the next connected one.
 - **Voice** is recorded in memory only and never saved to disk. It is sent for recognition to Groq (Whisper) if you have a Groq key, otherwise to Gemini. The log keeps only service numbers (loudness, recognition confidence), no sound and no text.
 - The app checks GitHub for updates. You can turn this off under "Advanced" → "Program" → "Updates".
 - Screenshots are never saved to disk. The history keeps only questions and answers.

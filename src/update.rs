@@ -10,6 +10,8 @@ use std::time::Duration;
 /// "owner/repo" on GitHub whose releases carry the new versions.
 pub const REPO: &str = "nortex-labs/nortex-assist";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The version shown to the user.
+pub const SHOWN_VERSION: &str = VERSION;
 /// Command-line flag of a freshly swapped portable exe: wait for the old process to exit first.
 pub const AFTER_UPDATE_ARG: &str = "--after-update";
 

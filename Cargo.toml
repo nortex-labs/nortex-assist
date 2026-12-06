@@ -1,6 +1,6 @@
 ﻿[package]
 name = "nortex-assist"
-version = "1.5.0"
+version = "1.5.2"
 edition = "2021"
 description = "Hotkey AI assistant overlay (Rust + Slint port)"
 
@@ -54,6 +54,10 @@ features = [
 # A copy for trying a new version: its own data folder next to the exe, the API keys taken
 # (read only) from the installed program's settings, no self-updates.
 test-copy = []
+# The owner's personal 1.5.1 (with Claude): installed as a separate program next to the public one,
+# own data folder (%APPDATA%\NortexAssistPersonal, filled from the installed program's on the first
+# start), own autostart entry, never updates itself.
+personal = ["test-copy"]
 
 [build-dependencies]
 slint-build = "1.18"
