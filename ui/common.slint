@@ -1,0 +1,1615 @@
+// Colours, small controls and the pieces of an answer, shared by all windows.
+
+
+export struct ThumbItem { img: image }
+// kind: 0 a text question, 1 a picture, 2 asked by voice; rate: 1 liked, -1 not
+export struct HistItem { title: string, sub: string, when: string, kind: int, rate: int, id: int }
+// a service in the list under the chat's header: its name, what it is, whether it can answer now
+export struct ModelRow { index: int, name: string, sub: string, ready: bool }
+// one piece of an answer: kind 0 paragraph, 1 heading, 2 bullet, 3 numbered, 4 quote, 5 code, 6 formula,
+// 7 the answer itself (the first paragraph, highlighted)
+export struct BlockItem { kind: int, text: string, rich: styled-text, label: string }
+export struct FileItem { name: string, info: string, folder: bool }
+// One question and its answer in the dialog. `open` false: folded to one line (older turns).
+// `action`: a button under an error ("gemini-key", "mic", "settings"), `action-text` its caption.
+// a web page an answer was taken from
+export struct SourceItem { title: string, site: string, url: string }
+export struct FeedItem {
+    q: string,
+    shots: int,
+    // names of the files sent with the question
+    files: string,
+    blocks: [BlockItem],
+    note: string,
+    error: bool,
+    action: string,
+    action-text: string,
+    open: bool,
+    preview: string,
+    waiting: bool,
+    // what to ask next: buttons under the newest answer
+    next: [string],
+    // the answer looked things up on the web, and the pages it used
+    web: bool,
+    sources: [SourceItem],
+    sources-open: bool,
+    // there is an explanation after the answer itself, folded under "Подробнее" (opened: in `blocks`;
+    // a nested layout would get a wrong height)
+    more: bool,
+    more-open: bool,
+    // 1 liked, -1 not
+    rate: int,
+    // just asked: it pops in (a redraw of the dialog must not repeat that)
+    fresh: bool,
+}
+// hint of the empty window: keycaps and what they do
+export struct HintRow { keys: [string], text: string }
+// a hotkey in the settings; `warn` is a soft remark, `bad` makes it red
+// a fact the assistant remembers (kind 0) or a learnt meaning of the user's words (kind 1)
+export struct MemItem { kind: int, index: int, text: string }
+export struct KeyRow { slot: int, label: string, keys: [string], warn: string, bad: bool }
+// `go`: the place in the program where the new thing can be tried ("" none)
+export struct NewsItem { tag: int, text: string, go: string }
+export struct NewsVersion { version: string, date: string, items: [NewsItem] }
+
+export global Theme {
+    in property <bool> dark: true;
+    in property <string> accent-name: "violet";
+    // the user's own accent (accent-name "custom") and a readable ink on top of it; set from Rust
+    in property <color> custom-accent: #8b7cf6;
+    in property <color> custom-ink: #ffffff;
+
+    // near-black (dark) and white (light); the accent is for the user's own words and small things
+    out property <color> window: dark ? #101216 : #ffffff;
+    // the header and the strip with the field
+    out property <color> bar: dark ? #14161b : #f6f6fa;
+    // an answer's bubble, cards
+    out property <color> surface: dark ? #1c1f26 : #f0f1f6;
+    out property <color> pop: dark ? #1d2027 : #ffffff;
+    out property <color> raised: dark ? #262a33 : #e5e6ee;
+    // the groove of a switch between several things; fits the chat and the settings page
+    out property <color> trough: dark ? #ffffff12 : #0000000f;
+    out property <color> field: dark ? #0d0f13 : #ffffff;
+    // the settings: laid out like the Windows ones, in the colours of the chat
+    out property <color> page: window;
+    out property <color> card: dark ? #1c1f26 : #f4f5f9;
+    out property <color> fg: dark ? #e9eaf0 : #1c1c21;
+    out property <color> muted: dark ? #a0a5b2 : #5b5c67;
+    out property <color> subtle: dark ? #8d92a0 : #696a75;
+    out property <color> line: dark ? #ffffff14 : #00000014;
+    out property <color> line-strong: dark ? #ffffff26 : #0000002b;
+    out property <color> hover: dark ? #ffffff0f : #0000000b;
+    // behind the mascot: the mascots are dark, a light plate keeps them seen
+    out property <color> plate: dark ? #d9d3ff : #e6e1ff;
+    out property <color> danger: dark ? #f07a74 : #c9433e;
+    out property <color> ok: dark ? #5fcf8e : #23955a;
+    out property <color> warn: dark ? #e7b25c : #a86d12;
+    out property <color> accent: accent-of(accent-name, dark);
+    out property <color> accent-ink: accent-ink-of(accent-name, dark);
+    // filled things with white words on them: the user's bubble, the main buttons
+    out property <color> solid: accent-of(accent-name, false);
+    out property <color> solid-ink: accent-ink-of(accent-name, false);
+    out property <color> accent-soft: accent.with-alpha(dark ? 0.16 : 0.12);
+    // accent used for text and small icons: the light theme needs a darker shade to stay readable
+    out property <color> accent-text: dark ? accent.brighter(0.12) : accent.darker(0.15);
+
+    public pure function accent-of(name: string, d: bool) -> color {
+        if (name == "custom") { return custom-accent; }
+        if (name == "blue") { return d ? #6aa2f5 : #2f6fd0; }
+        if (name == "green") { return d ? #56c48c : #1f8f57; }
+        if (name == "pink") { return d ? #e27bbd : #bf4593; }
+        if (name == "orange") { return d ? #eda35e : #bf6b1c; }
+        if (name == "red") { return d ? #ee7470 : #c9433e; }
+        if (name == "graphite") { return d ? #c4c5cc : #4f5059; }
+        return d ? #a195f9 : #6b5cf0;
+    }
+
+    pure function accent-ink-of(name: string, d: bool) -> color {
+        if (name == "custom") { return custom-ink; }
+        if (name == "graphite" && d) { return #1b1c20; }
+        return #ffffff;
+    }
+}
+
+// The one tooltip of the window; drawn on top of everything by MainWindow.
+export global Tip {
+    in-out property <string> text;
+    in-out property <length> x;
+    in-out property <length> y;
+    in-out property <length> anchor-h;
+}
+
+// Touch area that shows `tip` after the pointer rests on it for a moment.
+export component TipArea inherits TouchArea {
+    in property <string> tip;
+    property <bool> done: false;
+    changed has-hover => {
+        if (!self.has-hover) {
+            self.done = false;
+            Tip.text = "";
+        }
+    }
+    changed pressed => {
+        if (self.pressed) {
+            self.done = true;
+            Tip.text = "";
+        }
+    }
+    Timer {
+        interval: 1200ms;
+        running: root.has-hover && !root.done && root.tip != "";
+        triggered => {
+            root.done = true;
+            Tip.x = root.absolute-position.x;
+            Tip.y = root.absolute-position.y;
+            Tip.anchor-h = root.height;
+            Tip.text = root.tip;
+        }
+    }
+}
+
+// Fades in and rises a little when it appears (history, settings, answer area...).
+export component Panel inherits Rectangle {
+    property <bool> shown: false;
+    // switched on one frame after creation, so the change is animated (a change in init is not)
+    Timer { interval: 16ms; running: !root.shown; triggered => { root.shown = true; } }
+    opacity: shown ? 1 : 0;
+    animate opacity { duration: 170ms; easing: ease-out; }
+    VerticalLayout {
+        y: root.shown ? 0px : 6px;
+        height: parent.height;
+        animate y { duration: 200ms; easing: ease-out; }
+        @children
+    }
+}
+
+// The logo: a rounded accent square with two sparkles.
+export component Logo inherits Rectangle {
+    in property <length> size: 16px;
+    width: size;
+    height: size;
+    border-radius: size * 0.28;
+    background: Theme.solid;
+    Image {
+        source: @image-url("icons/spark.svg");
+        width: parent.width;
+        height: parent.height;
+        colorize: Theme.solid-ink;
+    }
+}
+
+// The mascot (0: the program's logo) on its light plate.
+export component Mascot inherits Rectangle {
+    in property <int> kind: 1;
+    in property <length> size: 30px;
+    in property <bool> plate: true;
+    // working: it hops
+    in property <bool> busy;
+    width: root.size;
+    height: root.size;
+    Rectangle {
+        border-radius: self.width / 2;
+        background: root.plate ? Theme.plate : transparent;
+        clip: root.plate;
+        if root.kind > 0: Image {
+            width: parent.width * (root.plate ? 0.84 : 1);
+            height: self.width;
+            y: (parent.height - self.height) / 2 - (root.busy ? Math.abs(Math.sin(animation-tick() / 1ms * 0.3deg)) * root.size * 0.14 : 0px);
+            image-rendering: root.size > 44px ? ImageRendering.pixelated : ImageRendering.smooth;
+            source: root.kind == 1 ? @image-url("mascots/spider.png")
+                : root.kind == 2 ? @image-url("mascots/wisp.png")
+                : root.kind == 3 ? @image-url("mascots/hedgehog.png")
+                : root.kind == 4 ? @image-url("mascots/robot.png")
+                : root.kind == 5 ? @image-url("mascots/bat.png")
+                : root.kind == 6 ? @image-url("mascots/owl.png")
+                : @image-url("mascots/cat.png");
+        }
+        if root.kind == 0: Logo {
+            size: root.size * (root.plate ? 0.72 : 0.9);
+            y: (parent.height - self.height) / 2 - (root.busy ? Math.abs(Math.sin(animation-tick() / 1ms * 0.3deg)) * root.size * 0.14 : 0px);
+        }
+    }
+}
+
+// What to ask next, as a chip; `own`: "write your own" (dashed in the design, quieter here).
+export component Chip inherits Rectangle {
+    in property <string> text;
+    in property <float> scale: 1.0;
+    in property <length> max-w: 300px;
+    in property <bool> own;
+    in property <bool> filled;
+    callback clicked();
+    width: min(cl.preferred-width + 24px, root.max-w);
+    height: 28px * root.scale;
+    border-radius: self.height / 2;
+    border-width: 1px;
+    border-color: ta.has-hover || root.filled ? Theme.solid : root.own ? Theme.line-strong : Theme.solid.with-alpha(0.85);
+    background: ta.pressed ? Theme.solid.darker(0.12) : ta.has-hover || root.filled ? Theme.solid : transparent;
+    animate background { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    cl := Text {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        text: root.text;
+        color: ta.has-hover || root.filled ? Theme.solid-ink : root.own ? Theme.muted : Theme.accent-text;
+        font-size: 12.5px * root.scale;
+        vertical-alignment: center;
+        overflow: TextOverflow.elide;
+    }
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// One word or picture of the little panel over an answer ("Перевести", "Копировать", like, dislike).
+export component BarItem inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> active;
+    in property <string> tip;
+    callback clicked();
+    width: root.text != "" ? bt.preferred-width + 14px : 26px;
+    height: 24px;
+    border-radius: 6px;
+    background: ta.pressed ? Theme.line-strong : ta.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.text != "" ? root.text : root.tip;
+    accessible-action-default => { root.clicked(); }
+    if root.text == "": Image {
+        source: root.icon;
+        width: 14px;
+        height: 14px;
+        colorize: root.active ? Theme.accent-text : ta.has-hover ? Theme.fg : Theme.muted;
+    }
+    bt := Text {
+        visible: root.text != "";
+        text: root.text;
+        color: root.active ? Theme.ok : ta.has-hover ? Theme.fg : Theme.muted;
+        font-size: 12px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TipArea {
+        tip: root.tip;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The mascot says something in the chat: an update, a missing key… with up to two buttons.
+export component Notice inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <string> yes;
+    in property <string> no;
+    // 0 news, 1 a problem
+    in property <int> level;
+    in property <length> room: 300px;
+    callback agreed();
+    callback declined();
+    width: root.room;
+    height: ncol.preferred-height;
+    Rectangle {
+        width: min(root.room, 330px);
+        x: 0px;
+        background: Theme.surface;
+        border-top-left-radius: 16px;
+        border-top-right-radius: 16px;
+        border-bottom-right-radius: 16px;
+        border-bottom-left-radius: 5px;
+        ncol := VerticalLayout {
+            padding: 10px;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: 7px;
+                Rectangle { width: 7px; height: 7px; y: 6px; border-radius: 3.5px; background: root.level == 1 ? #ff9f43 : Theme.accent; }
+                Text { text: root.title; color: Theme.fg; font-size: 13px; font-weight: 600; overflow: TextOverflow.elide; horizontal-stretch: 1; }
+            }
+            if root.text != "": Text {
+                width: min(root.room, 330px) - 24px;
+                height: self.preferred-height;
+                text: root.text;
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: TextWrap.word-wrap;
+            }
+            if root.yes != "" || root.no != "": HorizontalLayout {
+                padding-top: 4px;
+                spacing: 6px;
+                alignment: start;
+                if root.yes != "": Chip { text: root.yes; filled: true; clicked => { root.agreed(); } }
+                if root.no != "": Chip { text: root.no; own: true; clicked => { root.declined(); } }
+            }
+        }
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <bool> dot: false;
+    in property <string> tip;
+    in property <length> icon-size: 16px;
+    callback clicked();
+    width: 28px;
+    height: 28px;
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    border-radius: 7px;
+    background: !enabled ? transparent : ta.pressed ? Theme.line-strong : active ? Theme.accent-soft : ta.has-hover ? Theme.hover : transparent;
+    animate background { duration: 140ms; }
+    Image {
+        source: root.icon;
+        width: ta.pressed ? root.icon-size - 2px : root.icon-size;
+        height: self.width;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        colorize: !root.enabled ? Theme.subtle : root.active ? Theme.accent-text : ta.has-hover ? Theme.fg : Theme.muted;
+        animate width { duration: 90ms; easing: ease-out; }
+        animate colorize { duration: 160ms; }
+    }
+    // small notification dot (a new option in the settings)
+    if root.dot: Rectangle {
+        x: parent.width - 9px;
+        y: 4px;
+        width: 7px;
+        height: 7px;
+        border-radius: 3.5px;
+        background: Theme.accent;
+        border-width: 1.5px;
+        border-color: Theme.window;
+    }
+    ta := TipArea {
+        tip: root.tip;
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Drawn key ("Alt", "Q", "F8").
+export component Keycap inherits Rectangle {
+    in property <string> text;
+    in property <bool> lit: false;
+    width: max(24px, kt.preferred-width + 14px);
+    height: 22px;
+    border-radius: 6px;
+    background: lit ? Theme.accent-soft : Theme.raised;
+    border-width: 1px;
+    border-color: lit ? Theme.accent.with-alpha(0.6) : Theme.line-strong;
+    // a slightly thicker bottom edge, like a real key
+    Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        width: parent.width - 6px;
+        border-radius: 1px;
+        background: Theme.line;
+    }
+    kt := Text {
+        text: root.text;
+        color: root.lit ? Theme.accent-text : Theme.fg;
+        font-size: 12px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Keycaps joined with "+".
+export component KeyCombo inherits HorizontalLayout {
+    in property <[string]> keys;
+    in property <bool> lit: false;
+    spacing: 4px;
+    alignment: start;
+    for k[i] in root.keys: HorizontalLayout {
+        spacing: 4px;
+        if i > 0: Text { text: "+"; color: Theme.subtle; font-size: 12px; vertical-alignment: center; }
+        Keycap { text: k; lit: root.lit; }
+    }
+}
+
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    callback clicked();
+    height: 32px;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    width: max(64px, bl.preferred-width + 28px);
+    border-radius: 8px;
+    border-width: primary ? 0px : 1px;
+    border-color: danger ? Theme.danger.with-alpha(0.6) : ta.has-hover ? Theme.subtle : Theme.line-strong;
+    background: !enabled ? transparent
+        : primary ? (ta.pressed ? Theme.solid.darker(0.15) : ta.has-hover ? Theme.solid.brighter(0.08) : Theme.solid)
+        : (ta.pressed ? Theme.line-strong : ta.has-hover ? Theme.hover : transparent);
+    opacity: enabled ? 1 : 0.5;
+    animate background, border-color { duration: 140ms; }
+    bl := Text {
+        text: root.text;
+        color: root.primary ? Theme.solid-ink : root.danger ? Theme.danger : Theme.fg;
+        font-size: 12px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TipArea {
+        tip: root.tip;
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Small text link.
+export component LinkText inherits Text {
+    in property <string> tip;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    color: lta.has-hover ? Theme.fg : Theme.accent-text;
+    animate color { duration: 140ms; }
+    font-size: 12px;
+    lta := TipArea {
+        tip: root.tip;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// On / off switch.
+export component Toggle inherits Rectangle {
+    in-out property <bool> checked;
+    callback toggled(bool);
+    width: 36px;
+    height: 20px;
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.checked = !root.checked;
+        root.toggled(root.checked);
+    }
+    border-radius: 10px;
+    background: checked ? Theme.solid : Theme.line-strong;
+    animate background { duration: 160ms; }
+    Rectangle {
+        width: 14px;
+        height: 14px;
+        y: 3px;
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        border-radius: 7px;
+        background: root.checked ? Theme.solid-ink : Theme.dark ? #d8d8de : #ffffff;
+        animate x { duration: 160ms; easing: ease-out; }
+    }
+    TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+// Row of options with a highlight that slides to the chosen one.
+export component Segmented inherits Rectangle {
+    in property <[string]> items;
+    in property <[string]> tips;
+    in-out property <int> current;
+    callback picked(int);
+    property <length> seg-w: (self.width - 6px) / max(1, root.items.length);
+    height: 32px;
+    border-radius: 8px;
+    background: Theme.trough;
+    Rectangle {
+        x: 3px + root.current * root.seg-w;
+        y: 3px;
+        width: root.seg-w;
+        height: parent.height - 6px;
+        border-radius: 6px;
+        background: Theme.dark ? #3a3b42 : #ffffff;
+        drop-shadow-blur: 3px;
+        drop-shadow-color: #00000030;
+        opacity: root.current < 0 ? 0 : 1;
+        animate x { duration: 200ms; easing: ease-in-out; }
+    }
+    for it[i] in root.items: Rectangle {
+        x: 3px + i * root.seg-w;
+        y: 3px;
+        width: root.seg-w;
+        height: parent.height - 6px;
+        Text {
+            text: it;
+            font-size: 12px;
+            font-weight: i == root.current ? 600 : 400;
+            color: i == root.current ? Theme.fg : sta.has-hover ? Theme.fg : Theme.muted;
+            animate color { duration: 160ms; }
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: TextOverflow.elide;
+        }
+        sta := TipArea {
+            tip: i < root.tips.length ? root.tips[i] : "";
+            mouse-cursor: MouseCursor.pointer;
+            clicked => {
+                root.current = i;
+                root.picked(i);
+            }
+        }
+    }
+}
+
+export component Field inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> password: false;
+    in property <length> font-size: 13px;
+    callback edited();
+    callback accepted();
+    callback focus-lost();
+    public function focus-it() { ti.focus(); }
+    height: 32px;
+    background: Theme.field;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: ti.has-focus ? Theme.accent : fta.has-hover ? Theme.line-strong : Theme.line;
+    animate border-color { duration: 160ms; }
+    // Slint matches Ctrl+C/V/X/A by the typed letter, so they die on a Russian layout;
+    // handle the Cyrillic keys that sit on the same physical keys, plus Shift+Insert.
+    FocusScope {
+        x: 10px;
+        y: 0;
+        width: parent.width - 20px;
+        height: parent.height;
+        capture-key-pressed(e) => {
+            if (e.modifiers.control && !e.modifiers.alt) {
+                if (e.text == "м" || e.text == "М") { ti.paste(); return accept; }
+                if (e.text == "ф" || e.text == "Ф") { ti.select-all(); return accept; }
+                if (e.text == "с" || e.text == "С") { ti.copy(); return accept; }
+                if (e.text == "ч" || e.text == "Ч") { ti.cut(); return accept; }
+            }
+            if (e.modifiers.shift && e.text == Key.Insert) { ti.paste(); return accept; }
+            return reject;
+        }
+        // A bare TextInput never scrolls by itself, so a long line (an API key, a model name) ran
+        // out of the field. `cursor-position-changed` moves the Flickable to the cursor.
+        field-fl := Flickable {
+            width: parent.width;
+            height: parent.height;
+            interactive: false;
+            content-width: max(self.width, ti.width);
+            content-height: self.height;
+            ti := TextInput {
+                width: max(field-fl.width, self.preferred-width + 4px);
+                height: field-fl.height;
+                vertical-alignment: center;
+                text <=> root.text;
+                input-type: root.password ? InputType.password : InputType.text;
+                color: Theme.fg;
+                font-size: root.font-size;
+                single-line: true;
+                selection-background-color: Theme.accent.with-alpha(0.35);
+                selection-foreground-color: Theme.fg;
+                edited => { root.edited(); }
+                accepted => { root.accepted(); }
+                changed has-focus => {
+                    if (!self.has-focus) { root.focus-lost(); }
+                }
+                cursor-position-changed(cpos) => {
+                    if (cpos.x + field-fl.content-x < 0px) {
+                        field-fl.content-x = -cpos.x;
+                    } else if (cpos.x + field-fl.content-x > field-fl.width - 2px) {
+                        field-fl.content-x = field-fl.width - cpos.x - 2px;
+                    }
+                }
+                changed width => {
+                    if (field-fl.content-x < field-fl.width - self.width) {
+                        field-fl.content-x = min(0px, field-fl.width - self.width);
+                    }
+                }
+            }
+        }
+    }
+    if root.text == "": Text {
+        x: 10px;
+        y: 0;
+        width: parent.width - 20px;
+        height: parent.height;
+        vertical-alignment: center;
+        text: root.placeholder;
+        color: Theme.subtle;
+        font-size: root.font-size;
+        overflow: TextOverflow.elide;
+    }
+    fta := TouchArea {
+        // let a click anywhere in the frame focus the input
+        mouse-cursor: MouseCursor.text;
+        clicked => { ti.focus(); }
+    }
+}
+
+// A hotkey in the settings: drawn keys; a click waits for the new combination.
+export component KeyCapture inherits Rectangle {
+    in property <[string]> keys;
+    in property <bool> bad: false;
+    callback key(string, bool, bool, bool, bool);
+    callback cancelled();
+    // waiting for keys starts / ends: the program's own hotkeys are switched off meanwhile,
+    // otherwise pressing one of them would run it instead of being recorded
+    callback started();
+    callback ended();
+    height: 30px;
+    // one width for every row, so the captions next to the keys line up
+    width: max(140px, kc.preferred-width + 16px);
+    border-radius: 8px;
+    background: fs.has-focus ? Theme.accent-soft : hta.has-hover ? Theme.hover : transparent;
+    border-width: 1px;
+    border-color: fs.has-focus ? Theme.accent : root.bad ? Theme.danger : hta.has-hover ? Theme.line-strong : transparent;
+    animate background, border-color { duration: 140ms; }
+    accessible-role: button;
+    accessible-label: @tr("Сменить сочетание клавиш");
+    accessible-action-default => { fs.focus(); }
+    fs := FocusScope {
+        changed has-focus => {
+            if (self.has-focus) { root.started(); } else { root.ended(); }
+        }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                root.cancelled();
+                return accept;
+            }
+            root.key(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta);
+            return accept;
+        }
+    }
+    kc := KeyCombo {
+        x: 8px;
+        y: (parent.height - 22px) / 2;
+        height: 22px;
+        keys: root.keys;
+        opacity: fs.has-focus ? 0 : 1;
+    }
+    if fs.has-focus: Text {
+        text: @tr("нажми клавиши…");
+        color: Theme.accent-text;
+        font-size: 12px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    hta := TipArea {
+        tip: @tr("Нажми, потом нажми новое сочетание.\nEsc — отмена");
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { fs.focus(); }
+    }
+}
+
+export component OpacitySlider inherits Rectangle {
+    in-out property <float> value: 100;
+    in property <float> minimum: 10;
+    in property <float> maximum: 100;
+    callback changed(float);
+    height: 20px;
+    function apply(x: length) {
+        // the knob centre runs from 8px to width - 8px; whole percents only
+        root.value = Math.round(Math.clamp(root.minimum + (x - 8px) / (root.width - 16px) * (root.maximum - root.minimum), root.minimum, root.maximum));
+        root.changed(root.value);
+    }
+    Rectangle {
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        width: parent.width;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.line-strong;
+    }
+    Rectangle {
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        height: 4px;
+        width: (root.value - root.minimum) / (root.maximum - root.minimum) * (parent.width - 16px) + 8px;
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+    Rectangle {
+        width: sta.has-hover || sta.pressed ? 16px : 14px;
+        height: self.width;
+        x: (root.value - root.minimum) / (root.maximum - root.minimum) * (parent.width - 16px) + 8px - self.width / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: self.width / 2;
+        background: Theme.dark ? #ececf0 : #ffffff;
+        border-width: 1px;
+        border-color: Theme.line-strong;
+        animate width { duration: 120ms; easing: ease-out; }
+    }
+    sta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.apply(self.mouse-x);
+            }
+        }
+        moved => {
+            if (self.pressed) { root.apply(self.mouse-x); }
+        }
+    }
+}
+
+// "− 100 % +": steps through a list of values.
+export component Stepper inherits HorizontalLayout {
+    in property <[int]> steps;
+    in property <string> unit;
+    in-out property <int> index;
+    callback changed(int);
+    spacing: 2px;
+    alignment: end;
+    IconButton {
+        icon: @image-url("icons/l-chevron-left.svg");
+        enabled: root.index > 0;
+        clicked => {
+            root.index = Math.max(0, root.index - 1);
+            root.changed(root.index);
+        }
+    }
+    Text {
+        text: (root.index < root.steps.length ? root.steps[root.index] : 0) + root.unit;
+        min-width: 52px;
+        color: Theme.fg;
+        font-size: 12px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    IconButton {
+        icon: @image-url("icons/l-chevron-right.svg");
+        enabled: root.index < root.steps.length - 1;
+        clicked => {
+            root.index = Math.min(root.steps.length - 1, root.index + 1);
+            root.changed(root.index);
+        }
+    }
+}
+
+// Palette for the user's own accent colour: saturation/brightness square, hue strip, HEX/RGB field.
+export component AccentPicker inherits VerticalLayout {
+    in-out property <float> h;
+    in-out property <float> s;
+    in-out property <float> v;
+    in-out property <string> text;
+    callback picked(color);
+    callback text-edited(string);
+    spacing: 10px;
+    padding-top: 4px;
+
+    Rectangle {
+        height: 110px;
+        Rectangle {
+            border-radius: 8px;
+            clip: true;
+            background: hsv(root.h, 1, 1);
+            Rectangle { background: @linear-gradient(90deg, #ffffff 0%, #ffffff00 100%); }
+            Rectangle { background: @linear-gradient(180deg, #00000000 0%, #000000 100%); }
+        }
+        Rectangle {
+            width: 14px;
+            height: 14px;
+            x: root.s * parent.width - 7px;
+            y: (1 - root.v) * parent.height - 7px;
+            border-radius: 7px;
+            border-width: 2px;
+            border-color: #ffffff;
+            background: hsv(root.h, root.s, root.v);
+        }
+        TouchArea {
+            mouse-cursor: MouseCursor.crosshair;
+            function apply() {
+                root.s = Math.clamp(self.mouse-x / self.width, 0, 1);
+                root.v = 1 - Math.clamp(self.mouse-y / self.height, 0, 1);
+                root.picked(hsv(root.h, root.s, root.v));
+            }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { self.apply(); }
+            }
+            moved => { if (self.pressed) { self.apply(); } }
+        }
+    }
+    Rectangle {
+        height: 12px;
+        Rectangle {
+            border-radius: 6px;
+            background: @linear-gradient(90deg, #ff0000 0%, #ffff00 16.66%, #00ff00 33.33%, #00ffff 50%, #0000ff 66.66%, #ff00ff 83.33%, #ff0000 100%);
+        }
+        Rectangle {
+            width: 14px;
+            height: 14px;
+            x: root.h / 360 * (parent.width - 12px) + 6px - 7px;
+            y: -1px;
+            border-radius: 7px;
+            border-width: 2px;
+            border-color: #ffffff;
+            background: hsv(root.h, 1, 1);
+        }
+        TouchArea {
+            mouse-cursor: MouseCursor.pointer;
+            function apply() {
+                root.h = Math.clamp((self.mouse-x - 6px) / (self.width - 12px), 0, 1) * 359.9;
+                root.picked(hsv(root.h, root.s, root.v));
+            }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { self.apply(); }
+            }
+            moved => { if (self.pressed) { self.apply(); } }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle {
+            width: 32px;
+            border-radius: 8px;
+            background: hsv(root.h, root.s, root.v);
+            border-width: 1px;
+            border-color: Theme.line-strong;
+        }
+        Field {
+            text <=> root.text;
+            placeholder: @tr("#8F80F7 или 143, 128, 247");
+            edited => { root.text-edited(self.text); }
+            accepted => { root.text-edited(self.text); }
+        }
+    }
+}
+
+// "Copy" icon of a code block: turns into a check for a moment after the click.
+export component CopyIcon inherits Rectangle {
+    in property <string> tip: @tr("Копировать");
+    callback clicked();
+    property <bool> done: false;
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    background: cta.pressed ? Theme.line-strong : cta.has-hover ? Theme.hover : transparent;
+    animate background { duration: 140ms; }
+    Timer { interval: 1400ms; running: root.done; triggered => { root.done = false; } }
+    Image {
+        source: root.done ? @image-url("icons/l-check.svg") : @image-url("icons/l-copy.svg");
+        width: 15px;
+        height: 15px;
+        colorize: root.done ? Theme.ok : cta.has-hover ? Theme.fg : Theme.muted;
+    }
+    cta := TipArea {
+        tip: root.tip;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.done = true; root.clicked(); }
+    }
+}
+
+// Small RU / EN switch: the current language is highlighted, a click flips it.
+export component LangToggle inherits Rectangle {
+    in property <bool> en;
+    callback clicked();
+    width: 64px;
+    height: 26px;
+    border-radius: 7px;
+    background: Theme.trough;
+    Rectangle {
+        x: root.en ? parent.width / 2 + 1px : 3px;
+        y: 3px;
+        width: parent.width / 2 - 4px;
+        height: parent.height - 6px;
+        border-radius: 5px;
+        background: Theme.dark ? #3a3b42 : #ffffff;
+        animate x { duration: 160ms; easing: ease-out; }
+    }
+    HorizontalLayout {
+        Text { text: "RU"; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; color: root.en ? Theme.muted : Theme.fg; }
+        Text { text: "EN"; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; color: root.en ? Theme.fg : Theme.muted; }
+    }
+    TipArea {
+        tip: root.en ? "Switch to Russian" : "Switch to English";
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Under an answer that used the web: "🌐 Источники · 3 ⌄" (opens the list), or just "Искала в интернете".
+export component SourcesRow inherits Rectangle {
+    in property <int> count;
+    in property <bool> open;
+    callback clicked();
+    height: 24px;
+    HorizontalLayout {
+        alignment: start;
+        Rectangle {
+            width: row.preferred-width + 12px;
+            border-radius: 6px;
+            background: root.count > 0 && ta.has-hover ? Theme.hover : transparent;
+            animate background { duration: 120ms; }
+            row := HorizontalLayout {
+                x: 6px;
+                spacing: 5px;
+                Image {
+                    source: @image-url("icons/l-web.svg");
+                    width: 13px;
+                    height: 13px;
+                    y: (parent.height - self.height) / 2;
+                    colorize: Theme.accent-text;
+                }
+                Text {
+                    text: root.count > 0 ? @tr("Источники · {}", root.count) : @tr("Искала в интернете");
+                    color: root.count > 0 && ta.has-hover ? Theme.fg : Theme.muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                if root.count > 0: Image {
+                    source: @image-url("icons/l-chevron-down.svg");
+                    width: 12px;
+                    height: 12px;
+                    y: (parent.height - self.height) / 2;
+                    transform-rotation: root.open ? 180deg : 0deg;
+                    animate transform-rotation { duration: 150ms; }
+                    colorize: Theme.muted;
+                }
+            }
+            ta := TipArea {
+                enabled: root.count > 0;
+                tip: root.open ? @tr("Скрыть источники") : @tr("Страницы, откуда взят ответ");
+                mouse-cursor: root.count > 0 ? MouseCursor.pointer : MouseCursor.default;
+                clicked => { root.clicked(); }
+            }
+        }
+    }
+    accessible-role: button;
+    accessible-label: root.count > 0 ? @tr("Источники · {}", root.count) : @tr("Искала в интернете");
+    accessible-action-default => { if (root.count > 0) { root.clicked(); } }
+}
+
+// One web page under the answer: its title and site; a click opens it in the browser.
+export component SourceLink inherits Rectangle {
+    in property <SourceItem> item;
+    callback clicked();
+    height: 26px;
+    border-radius: 6px;
+    background: ta.has-hover ? Theme.hover : transparent;
+    animate background { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: root.item.title;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        padding-left: 24px;
+        padding-right: 6px;
+        spacing: 8px;
+        Text {
+            text: root.item.title;
+            color: ta.has-hover ? Theme.fg : Theme.accent-text;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: TextOverflow.elide;
+            horizontal-stretch: 1;
+        }
+        if root.item.title != root.item.site: Text {
+            text: root.item.site;
+            color: Theme.subtle;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: TextOverflow.elide;
+            max-width: 120px;
+            horizontal-stretch: 0;
+        }
+    }
+    ta := TipArea {
+        tip: root.item.url;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// One piece of an answer drawn according to its kind.
+export component AnswerBlock inherits VerticalLayout {
+    in property <BlockItem> b;
+    in property <float> scale: 1.0;
+    in property <bool> first: false;
+    callback copy-code(string);
+    padding-top: root.b.kind == 1 && !root.first ? 6px : 0px;
+
+    if root.b.kind == 0: StyledText {
+        text: root.b.rich;
+        default-color: Theme.fg;
+        default-font-size: 14px * root.scale;
+    }
+    // the answer itself: first, bigger and heavier
+    if root.b.kind == 7: StyledText {
+        text: root.b.rich;
+        default-color: Theme.fg;
+        default-font-size: 15px * root.scale;
+    }
+    if root.b.kind == 1: Text {
+        text: root.b.text;
+        wrap: TextWrap.word-wrap;
+        color: Theme.fg;
+        font-weight: 700;
+        font-size: (root.b.label == "1" ? 18px : root.b.label == "2" ? 16px : 15px) * root.scale;
+    }
+    if root.b.kind == 2: HorizontalLayout {
+        spacing: 6px;
+        padding-left: 2px;
+        Rectangle {
+            width: 12px;
+            Rectangle {
+                x: 3px;
+                y: 8px * root.scale;
+                width: 5px;
+                height: 5px;
+                border-radius: 2.5px;
+                background: Theme.muted;
+            }
+        }
+        StyledText {
+            text: root.b.rich;
+            default-color: Theme.fg;
+            default-font-size: 14px * root.scale;
+        }
+    }
+    if root.b.kind == 3: HorizontalLayout {
+        spacing: 4px;
+        padding-left: 2px;
+        Text {
+            text: root.b.label;
+            width: 22px * root.scale;
+            color: Theme.muted;
+            font-size: 14px * root.scale;
+            horizontal-alignment: left;
+            vertical-alignment: top;
+        }
+        StyledText {
+            text: root.b.rich;
+            default-color: Theme.fg;
+            default-font-size: 14px * root.scale;
+        }
+    }
+    if root.b.kind == 4: HorizontalLayout {
+        spacing: 10px;
+        padding-left: 2px;
+        Rectangle { width: 3px; border-radius: 1.5px; background: Theme.line-strong; }
+        StyledText {
+            text: root.b.rich;
+            default-color: Theme.muted;
+            default-font-size: 14px * root.scale;
+        }
+    }
+    if root.b.kind == 5: Rectangle {
+        background: Theme.dark ? #14161b : #ffffff;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.line;
+        VerticalLayout {
+            padding-bottom: 10px;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 4px;
+                padding-top: 4px;
+                Text {
+                    text: root.b.label == "" ? @tr("код") : root.b.label;
+                    color: Theme.muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                CopyIcon { tip: @tr("Скопировать этот код"); clicked => { root.copy-code(root.b.text); } }
+            }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                TextInput {
+                    text: root.b.text;
+                    read-only: true;
+                    single-line: false;
+                    wrap: TextWrap.word-wrap;
+                    color: Theme.fg;
+                    font-family: "Consolas";
+                    font-size: 13px * root.scale;
+                    selection-background-color: Theme.accent.with-alpha(0.35);
+                    selection-foreground-color: Theme.fg;
+                }
+            }
+        }
+    }
+    if root.b.kind == 6: Rectangle {
+        background: Theme.dark ? #14161b : #ffffff;
+        border-radius: 8px;
+        HorizontalLayout {
+            padding: 6px;
+            padding-left: 12px;
+            padding-right: 12px;
+            Text {
+                text: root.b.text;
+                wrap: TextWrap.word-wrap;
+                color: Theme.fg;
+                font-family: "Cambria Math";
+                font-size: 16px * root.scale;
+                font-italic: true;
+            }
+        }
+    }
+}
+
+export component Thinking inherits HorizontalLayout {
+    in property <length> size: 14px;
+    in property <color> color: Theme.muted;
+    in property <string> text: @tr("Думаю");
+    spacing: root.text == "" ? 4px : 3px;
+    alignment: start;
+    if root.text != "": Text { text: root.text; color: root.color; font-size: root.size; vertical-alignment: center; }
+    for i in [0, 1, 2]: Rectangle {
+        // 0 → 1 → 0 once in 1.2 s, the dots one after another
+        property <float> up: Math.max(0, Math.sin(animation-tick() / 1ms * 0.3deg - i * 50deg));
+        width: root.size * (root.text == "" ? 0.42 : 0.3);
+        height: self.width;
+        y: (parent.height - self.height) / 2 + (root.text == "" ? 0px : root.size * 0.22) - self.up * 3px;
+        border-radius: self.width / 2;
+        background: root.color;
+        opacity: 0.3 + 0.7 * self.up;
+    }
+}
+
+// Live sound level while recording: thin bars, the newest on the right.
+export component Wave inherits Rectangle {
+    in property <[float]> levels;
+    in property <color> bar-color: Theme.accent;
+    min-height: 24px;
+    for l[i] in root.levels: Rectangle {
+        x: i * 5px;
+        width: 3px;
+        height: Math.max(3px, Math.min(1, l) * 22px);
+        y: (parent.height - self.height) / 2;
+        border-radius: 1.5px;
+        background: root.bar-color;
+        animate height { duration: 90ms; }
+    }
+}
+
+// Pulsing red recording dot.
+export component RecDot inherits Rectangle {
+    width: 10px;
+    height: 10px;
+    border-radius: 5px;
+    background: #ef4b4b;
+    opacity: 0.45 + 0.55 * Math.abs(Math.sin(animation-tick() / 1ms * 0.2deg));
+}
+
+// The service that answers, in the chat's header: "● Groq · Qwen ▾". The list also has the look
+// (everyday / for tests / own) in one row.
+export component ModelChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> ok: true;
+    in property <[ModelRow]> rows;
+    in property <int> current;
+    in property <int> mode;
+    in property <length> room: 400px;
+    in property <length> max-w: 150px;
+    callback picked(int);
+    callback mode-picked(int);
+    // only for screenshots of the demo scenes: opens the list
+    in property <bool> demo-open;
+    changed demo-open => { if (self.demo-open) { popup.show(); } }
+    height: 26px;
+    width: min(label.preferred-width + 44px, root.max-w);
+    border-radius: 13px;
+    background: cta.pressed ? Theme.line-strong : cta.has-hover ? Theme.raised : Theme.dark ? #1d2027 : #e9eaf1;
+    animate background { duration: 120ms; }
+    accessible-role: combobox;
+    accessible-label: @tr("Нейросеть");
+    accessible-value: label.text;
+    accessible-action-default => { popup.show(); }
+    Rectangle {
+        x: 10px;
+        y: (parent.height - self.height) / 2;
+        width: 7px;
+        height: 7px;
+        border-radius: 3.5px;
+        background: root.ok ? #41d07a : #ff9f43;
+    }
+    label := Text {
+        x: 23px;
+        width: parent.width - 43px;
+        height: parent.height;
+        text: root.text;
+        color: Theme.fg;
+        font-size: 12px;
+        vertical-alignment: center;
+        overflow: TextOverflow.elide;
+    }
+    Image {
+        x: parent.width - 19px;
+        y: (parent.height - self.height) / 2;
+        source: @image-url("icons/l-chevron-down.svg");
+        width: 11px;
+        height: 11px;
+        colorize: Theme.muted;
+    }
+    cta := TipArea {
+        tip: @tr("Кто отвечает и как выглядит ответ");
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { popup.show(); }
+    }
+    popup := PopupWindow {
+        // never taller than the window itself: a low one scrolls the list
+        property <length> list-h: min(root.rows.length * 38px, root.room - 94px);
+        x: min(0px, root.width - 216px);
+        y: root.height + 4px;
+        width: 216px;
+        height: self.list-h + 46px;
+        Rectangle {
+            background: Theme.pop;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.line-strong;
+            clip: true;
+            Flickable {
+                x: 4px;
+                y: 4px;
+                width: parent.width - 8px;
+                height: popup.list-h;
+                content-height: root.rows.length * 38px;
+                for r[i] in root.rows: Rectangle {
+                    y: i * 38px;
+                    width: parent.width;
+                    height: 37px;
+                    border-radius: 7px;
+                    background: ita.has-hover ? Theme.hover : r.index == root.current ? Theme.accent-soft : transparent;
+                    Rectangle {
+                        x: 8px;
+                        y: 9px;
+                        width: 6px;
+                        height: 6px;
+                        border-radius: 3px;
+                        background: r.ready ? #41d07a : Theme.line-strong;
+                    }
+                    Text { x: 22px; y: 3px; width: parent.width - 28px; text: r.name; color: Theme.fg; font-size: 13px; font-weight: r.index == root.current ? 600 : 400; overflow: TextOverflow.elide; }
+                    Text { x: 22px; y: 19px; width: parent.width - 28px; text: r.sub; color: Theme.muted; font-size: 12px; overflow: TextOverflow.elide; }
+                    ita := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => { root.picked(r.index); }
+                    }
+                }
+            }
+            Rectangle { y: popup.list-h + 5px; height: 1px; background: Theme.line; }
+            for m[i] in [@tr("Обычный"), @tr("Для тестов"), @tr("Свой")]: Rectangle {
+                x: 5px + i * 69px;
+                y: popup.list-h + 10px;
+                width: 68px;
+                height: 30px;
+                border-radius: 7px;
+                background: mta.has-hover ? Theme.hover : i == root.mode ? Theme.accent-soft : transparent;
+                Text { text: m; width: parent.width - 4px; color: i == root.mode ? Theme.accent-text : Theme.muted; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; overflow: TextOverflow.elide; }
+                mta := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => { root.mode-picked(i); }
+                }
+            }
+        }
+    }
+}
+
+// Drop-down list in the colours of the app (the standard one marks the choice with Windows' own
+// colour and greys the chosen line out). `short`: what the closed field shows (optional).
+export component Select inherits Rectangle {
+    in property <[string]> model;
+    in property <[string]> short;
+    in property <length> list-width: 0px;
+    in-out property <int> current-index;
+    callback selected(int);
+    property <string> shown: root.current-index >= 0 && root.current-index < root.short.length ? root.short[root.current-index]
+        : root.current-index >= 0 && root.current-index < root.model.length ? root.model[root.current-index] : "";
+    height: 32px;
+    border-radius: 8px;
+    background: sta.pressed ? Theme.line-strong : sta.has-hover ? Theme.hover : Theme.field;
+    border-width: 1px;
+    border-color: sta.has-hover ? Theme.subtle : Theme.line-strong;
+    animate background, border-color { duration: 140ms; }
+    accessible-role: combobox;
+    accessible-value: root.shown;
+    accessible-action-default => { popup.show(); }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 6px;
+        Text { text: root.shown; color: Theme.fg; font-size: 12px; vertical-alignment: center; overflow: TextOverflow.elide; horizontal-stretch: 1; }
+        Image {
+            source: @image-url("icons/l-chevron-down.svg");
+            width: 14px;
+            height: 14px;
+            y: (parent.height - self.height) / 2;
+            colorize: Theme.muted;
+        }
+    }
+    sta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { popup.show(); }
+    }
+    popup := PopupWindow {
+        property <length> w: max(root.width, root.list-width);
+        // opens under the field, its right edge on the field's right edge (it stays inside the window)
+        x: root.width - self.w;
+        y: root.height + 4px;
+        width: self.w;
+        Rectangle {
+            background: Theme.pop;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.line-strong;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: #00000050;
+            VerticalLayout {
+                padding: 4px;
+                spacing: 1px;
+                for it[i] in root.model: Rectangle {
+                    height: 30px;
+                    border-radius: 6px;
+                    background: ita.has-hover ? Theme.hover : i == root.current-index ? Theme.accent-soft : transparent;
+                    if i == root.current-index: Rectangle {
+                        x: 3px;
+                        y: (parent.height - self.height) / 2;
+                        width: 3px;
+                        height: 14px;
+                        border-radius: 1.5px;
+                        background: Theme.accent;
+                    }
+                    Text {
+                        x: 12px;
+                        width: parent.width - 18px;
+                        height: parent.height;
+                        text: it;
+                        color: Theme.fg;
+                        font-size: 12px;
+                        font-weight: i == root.current-index ? 600 : 400;
+                        vertical-alignment: center;
+                        overflow: TextOverflow.elide;
+                    }
+                    ita := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => {
+                            root.current-index = i;
+                            root.selected(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The mascot in the settings tells about the row under the pointer, and a question to it lights a row up.
+export global Guide {
+    in-out property <string> say;
+    in-out property <string> flash;
+    // where the lit row is on the page
+    in-out property <length> flash-y;
+}
+
+// A card of the settings, like a row in the Windows 11 ones. `name`: what "Спроси меня…" finds.
+export component SetCard inherits TouchArea {
+    in property <string> name;
+    in property <string> tip;
+    property <bool> lit: root.name != "" && Guide.flash == root.name;
+    mouse-cursor: MouseCursor.default;
+    changed has-hover => { if (self.has-hover && root.tip != "") { Guide.say = root.tip; } }
+    changed lit => { if (self.lit) { Guide.flash-y = self.y; Guide.say = root.tip; } }
+    Rectangle {
+        border-radius: 6px;
+        background: root.lit ? Theme.accent.with-alpha(0.22) : Theme.card;
+        border-width: root.lit ? 2px : 1px;
+        border-color: root.lit ? Theme.accent : root.has-hover ? Theme.accent.with-alpha(0.45) : Theme.line;
+        animate background, border-color { duration: 220ms; }
+        VerticalLayout { @children }
+    }
+}
+
+// A picture, the name (and a couple of words under it), the control on the right.
+export component RowLine inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <string> sub;
+    height: 54px;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 12px;
+        spacing: 12px;
+        Image {
+            source: root.icon;
+            width: 18px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            colorize: Theme.muted;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+            Text { text: root.label; color: Theme.fg; font-size: 13.5px; overflow: TextOverflow.elide; }
+            if root.sub != "": Text { text: root.sub; color: Theme.muted; font-size: 12px; overflow: TextOverflow.elide; }
+        }
+        HorizontalLayout {
+            alignment: end;
+            VerticalLayout { alignment: center; @children }
+        }
+    }
+}
+
+export component SettingRow inherits SetCard {
+    in property <image> icon;
+    in property <string> label;
+    in property <string> sub;
+    RowLine {
+        icon: root.icon;
+        label: root.label;
+        sub: root.sub;
+        @children
+    }
+}
+
+// A card with its line on top and more under it (a list, a field…).
+export component SettingBox inherits SetCard {
+    in property <image> icon;
+    in property <string> label;
+    in property <string> sub;
+    RowLine { icon: root.icon; label: root.label; sub: root.sub; }
+    VerticalLayout {
+        padding-left: 44px;
+        padding-right: 12px;
+        padding-bottom: 12px;
+        spacing: 6px;
+        @children
+    }
+}
+
+// The same, opened by a click on its line.
+export component FoldBox inherits SetCard {
+    in property <image> icon;
+    in property <string> label;
+    in property <string> sub;
+    in-out property <bool> open;
+    Rectangle {
+        height: 54px;
+        RowLine {
+            icon: root.icon;
+            label: root.label;
+            sub: root.sub;
+            Image {
+                source: @image-url("icons/l-chevron-down.svg");
+                width: 14px;
+                height: 14px;
+                colorize: Theme.muted;
+                transform-rotation: root.open ? 180deg : 0deg;
+                animate transform-rotation { duration: 180ms; easing: ease-out; }
+            }
+        }
+        // beside the row, not inside it: its width must not depend on the row's own layout
+        TouchArea {
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { root.open = !root.open; }
+        }
+    }
+    VerticalLayout {
+        padding-left: 44px;
+        padding-right: 12px;
+        padding-bottom: root.open ? 12px : 0px;
+        spacing: 6px;
+        @children
+    }
+}
+
+// A section in the list on the left.
+export component NavItem inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <bool> on;
+    in property <string> tip;
+    callback clicked();
+    height: 36px;
+    border-radius: 5px;
+    background: root.on ? Theme.line-strong.with-alpha(0.10) : nta.has-hover ? Theme.hover : transparent;
+    animate background { duration: 120ms; }
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    Rectangle {
+        x: 0;
+        y: (parent.height - self.height) / 2;
+        width: 3px;
+        height: root.on ? 16px : 0px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+        animate height { duration: 160ms; easing: ease-out; }
+    }
+    Image { x: 12px; y: (parent.height - self.height) / 2; width: 16px; height: 16px; source: root.icon; colorize: root.on ? Theme.accent-text : Theme.muted; }
+    Text { x: 38px; width: parent.width - 42px; height: parent.height; text: root.text; color: Theme.fg; font-size: 13px; font-weight: root.on ? 600 : 400; vertical-alignment: center; overflow: TextOverflow.elide; }
+    nta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        changed has-hover => { if (self.has-hover && root.tip != "") { Guide.say = root.tip; } }
+        clicked => { root.clicked(); }
+    }
+}
+
+// A service to choose: its logo, name, one line about it.
+export component ProviderCard inherits Rectangle {
+    in property <string> title;
+    in property <string> sub;
+    in property <image> logo;
+    in property <bool> selected;
+    in property <string> tip;
+    callback clicked();
+    height: 48px;
+    horizontal-stretch: 1;
+    preferred-width: 100px;
+    min-width: 90px;
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-action-default => { root.clicked(); }
+    border-radius: 6px;
+    background: selected ? Theme.accent-soft : pta.has-hover ? Theme.hover : transparent;
+    border-width: selected ? 2px : 1px;
+    border-color: selected ? Theme.accent : Theme.line-strong;
+    animate background, border-color { duration: 150ms; }
+    Image { x: 9px; y: (parent.height - self.height) / 2; source: root.logo; width: 20px; height: 20px; }
+    Text { x: 36px; y: 7px; width: parent.width - 40px; text: root.title; color: Theme.fg; font-size: 13px; font-weight: 600; overflow: TextOverflow.elide; }
+    Text { x: 36px; y: 24px; width: parent.width - 40px; text: root.sub; color: Theme.muted; font-size: 12px; overflow: TextOverflow.elide; }
+    pta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        changed has-hover => { if (self.has-hover) { Guide.say = root.tip; } }
+        clicked => { root.clicked(); }
+    }
+}
+
+// "Новое" / "Улучшено" / "Исправлено": quiet labels in one style.
+export component NewsTag inherits Rectangle {
+    in property <int> tag;
+    width: 76px;
+    height: 18px;
+    border-radius: 5px;
+    background: Theme.trough;
+    Text {
+        text: root.tag == 0 ? @tr("Новое") : root.tag == 1 ? @tr("Улучшено") : @tr("Исправлено");
+        color: root.tag == 0 ? Theme.fg : Theme.muted;
+        font-size: 12px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component ColorDot inherits Rectangle {
+    in property <color> dot-color;
+    in property <bool> picked;
+    in property <bool> rainbow: false;
+    in property <string> tip;
+    callback clicked();
+    width: 26px;
+    height: 26px;
+    Rectangle {
+        width: dta.has-hover || root.picked ? 24px : 20px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: root.dot-color;
+        border-width: root.picked ? 2px : 0px;
+        border-color: Theme.fg;
+        animate width { duration: 150ms; easing: ease-out; }
+        if root.rainbow: Image { source: @image-url("icons/rainbow.svg"); width: parent.width; height: parent.height; }
+    }
+    dta := TipArea {
+        tip: root.tip;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}

@@ -69,6 +69,19 @@ pub fn encode_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Option<String> {
     Some(base64::engine::general_purpose::STANDARD.encode(buf))
 }
 
+/// Scaled down to fit `max` on its long side, as base64 JPEG, with the size it ended up.
+/// For pictures the AI points at: it answers in the pixels it actually saw.
+pub fn encode_rgba_fit(width: u32, height: u32, rgba: Vec<u8>, max: u32) -> Option<(String, u32, u32)> {
+    let img = DynamicImage::ImageRgba8(RgbaImage::from_raw(width, height, rgba)?);
+    let k = (max as f64 / width.max(height) as f64).min(1.0);
+    let (w, h) = (((width as f64 * k).round() as u32).max(1), ((height as f64 * k).round() as u32).max(1));
+    // a screen's text stays sharp enough with the plain filter, which is several times faster
+    let img = if k < 1.0 { img.resize_exact(w, h, FilterType::Triangle) } else { img };
+    let mut buf = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, JPEG_QUALITY).encode_image(&img.to_rgb8()).ok()?;
+    Some((base64::engine::general_purpose::STANDARD.encode(buf), w, h))
+}
+
 /// An image ready to attach: base64 JPEG for the model and a small RGBA thumbnail for the UI.
 pub type Shot = (String, (u32, u32, Vec<u8>));
 

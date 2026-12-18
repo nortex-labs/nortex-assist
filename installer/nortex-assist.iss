@@ -3,7 +3,7 @@
 ; Output: installer\Output\NortexAssist-Setup-<version>.exe
 
 #define MyAppName "Nortex Assist"
-#define MyAppVersion "1.5.2"
+#define MyAppVersion "1.6.0"
 #define MyAppExe "nortex-assist.exe"
 
 [Setup]
@@ -38,6 +38,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\target\release\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
+; speech recognition on the computer (what it knows is downloaded from the settings, if wanted)
+Source: "..\target\release\sherpa-onnx-c-api.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\onnxruntime.dll"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"

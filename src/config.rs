@@ -95,25 +95,6 @@ impl Hotkeys {
     }
 }
 
-/// A ready-made follow-up under the answer ("Объясни", "Короче"...): the button text and what is sent.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct QuickAction {
-    pub label: String,
-    pub prompt: String,
-}
-
-/// The buttons under an answer when the user has not changed them. The last one ("Другой
-/// вариант") is special: it asks the same question again and marks the answer as not good enough.
-pub fn default_actions() -> Vec<QuickAction> {
-    let t = crate::i18n::tr;
-    vec![
-        QuickAction { label: t("Объясни"), prompt: t("Объясни этот ответ: почему так и как к нему прийти. Коротко, по шагам.") },
-        QuickAction { label: t("Короче"), prompt: t("Сократи ответ до самого главного.") },
-        QuickAction { label: t("Переведи"), prompt: t("Переведи ответ на английский язык (если он уже на английском — на русский).") },
-    ]
-}
-
-pub const MAX_ACTIONS: usize = 3;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -126,6 +107,24 @@ pub struct Rect {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Config {
+    /// The voice helper as a whole: off until the user switches it on (None). Off, nothing of it runs:
+    /// no watching of the keyboard, no microphone, no timers.
+    pub helper: Option<bool>,
+    /// Big tasks go to Claude Code without the "yes / no"
+    pub task_no_ask: bool,
+    /// Voice commands: "hold and speak" and "tap — listen" are on unless switched off;
+    /// "by the name" is off until chosen. They can be combined or all switched off.
+    pub voice_no_hold: bool,
+    pub voice_no_tap: bool,
+    pub voice_name: bool,
+    /// Who shows that it listens: 0 the letter "N", 1 spider, 2 wisp, 3 hedgehog, 4 robot, 5 bat, 6 owl, 7 cat (None = spider)
+    pub mascot: Option<u8>,
+    /// By the name: after a command it hears this many seconds without the name (None = 30)
+    pub voice_follow: Option<u32>,
+    /// The keys (virtual-key codes; None = the right Shift for both, F9 for a test)
+    pub voice_hold_vk: Option<u32>,
+    pub voice_tap_vk: Option<u32>,
+    pub test_vk: Option<u32>,
     pub gemini_key: String,
     pub groq_key: String,
     pub provider: String,
@@ -137,6 +136,8 @@ pub struct Config {
     pub overlay_mode: bool,
     /// Text size of the game-overlay window in px (one of OVERLAY_FONTS); None = 16.
     pub overlay_font: Option<u32>,
+    /// How well the answer on top of other windows is seen (0.2–1); None = 0.6.
+    pub overlay_visible: Option<f32>,
     /// Screenshot hotkey grabs the whole monitor at once instead of opening the Windows snipping tool.
     pub full_screenshot: bool,
     /// Screenshot hotkey: "select" (own area picker), "full" (whole monitor) or "snip" (Windows snipping tool).
@@ -160,10 +161,6 @@ pub struct Config {
     pub smart_offer: String,
     /// The version whose "what's new" the user has seen (shown once after an update).
     pub seen_version: String,
-    /// Own set of buttons under the answer; None = the default ones.
-    pub actions: Option<Vec<QuickAction>>,
-    /// "Расширенные" is switched on in the settings.
-    pub advanced: bool,
     /// Size of the answer text in percent (one of TEXT_SCALES); None = 100.
     pub text_scale: Option<u32>,
     /// Interface language: "en" for English, anything else is Russian.
@@ -194,20 +191,67 @@ pub struct ModeSet {
     pub overlay_mode: bool,
     pub opacity: f32,
     pub overlay_font: u32,
+    #[serde(default)]
+    pub overlay_visible: Option<f32>,
     pub text_scale: u32,
     pub theme: String,
 }
 
-/// "Для тестов": answers in the small window on top, the main window see-through, short answers.
-pub const TEST_OPACITY: f32 = 0.4;
+/// How well the answer on top of other windows is seen unless set otherwise.
+pub const OVERLAY_VISIBLE: f32 = 0.6;
+
+/// Keys that can be given to the voice and the test: (code, name in the settings).
+pub const VOICE_KEYS: [(u32, &str); 12] = [
+    (0xA1, "Правый Shift"),
+    (0xA3, "Правый Ctrl"),
+    (0xA5, "Правый Alt"),
+    (0x14, "Caps Lock"),
+    (0x77, "F8"),
+    (0x78, "F9"),
+    (0x79, "F10"),
+    (0x7A, "F11"),
+    (0x7B, "F12"),
+    (0x13, "Pause"),
+    (0x91, "Scroll Lock"),
+    (0x2D, "Insert"),
+];
+/// The seconds offered for "hears without the name after a command".
+pub const FOLLOW_STEPS: [u32; 8] = [0, 10, 20, 30, 60, 120, 180, 300];
 
 impl Config {
+    pub fn mascot(&self) -> u8 {
+        self.mascot.unwrap_or(1).min(7)
+    }
+    pub fn helper(&self) -> bool {
+        self.helper.unwrap_or(cfg!(feature = "test-copy"))
+    }
+    pub fn voice_hold(&self) -> bool {
+        !self.voice_no_hold
+    }
+    pub fn voice_tap(&self) -> bool {
+        !self.voice_no_tap
+    }
+    pub fn follow_secs(&self) -> u32 {
+        self.voice_follow.unwrap_or(30).min(600)
+    }
+    pub fn hold_vk(&self) -> u32 {
+        self.voice_hold_vk.filter(|v| VOICE_KEYS.iter().any(|k| k.0 == *v)).unwrap_or(0xA1)
+    }
+    pub fn tap_vk(&self) -> u32 {
+        self.voice_tap_vk.filter(|v| VOICE_KEYS.iter().any(|k| k.0 == *v)).unwrap_or(0xA1)
+    }
+    /// 0: no key for the test (only by voice)
+    pub fn test_vk(&self) -> u32 {
+        self.test_vk.filter(|v| *v == 0 || VOICE_KEYS.iter().any(|k| k.0 == *v)).unwrap_or(0x78)
+    }
+
     /// The current look as a mode.
     pub fn mode_set(&self) -> ModeSet {
         ModeSet {
             overlay_mode: self.overlay_mode,
             opacity: self.opacity(),
             overlay_font: self.overlay_font(),
+            overlay_visible: Some(self.overlay_visible()),
             text_scale: self.text_scale(),
             theme: self.theme_mode().to_string(),
         }
@@ -218,13 +262,13 @@ impl Config {
         let close = |a: f32, b: f32| (a - b).abs() < 0.005;
         // the own mode first: it pins more settings, so it is the more exact match
         if let Some(m) = &self.own_mode {
-            if m.overlay_mode == self.overlay_mode && close(m.opacity, self.opacity()) && m.overlay_font == self.overlay_font() && m.text_scale == self.text_scale() && m.theme == self.theme_mode() {
+            if m.overlay_mode == self.overlay_mode && close(m.opacity, self.opacity()) && m.overlay_font == self.overlay_font() && m.overlay_visible.is_none_or(|v| close(v, self.overlay_visible())) && m.text_scale == self.text_scale() && m.theme == self.theme_mode() {
                 return 2;
             }
         }
         if !self.overlay_mode && close(self.opacity(), 1.0) {
             0
-        } else if self.overlay_mode && close(self.opacity(), TEST_OPACITY) {
+        } else if self.overlay_mode && close(self.overlay_visible(), OVERLAY_VISIBLE) {
             1
         } else {
             -1
@@ -385,6 +429,9 @@ impl Config {
     pub fn opacity(&self) -> f32 {
         self.opacity.filter(|o| o.is_finite()).map(|o| o.clamp(MIN_OPACITY, 1.0)).unwrap_or(1.0)
     }
+    pub fn overlay_visible(&self) -> f32 {
+        self.overlay_visible.filter(|o| o.is_finite()).map(|o| o.clamp(0.2, 1.0)).unwrap_or(OVERLAY_VISIBLE)
+    }
     pub fn overlay_font(&self) -> u32 {
         self.overlay_font.filter(|f| OVERLAY_FONTS.contains(f)).unwrap_or(DEFAULT_OVERLAY_FONT)
     }
@@ -396,12 +443,6 @@ impl Config {
     }
     pub fn smart_keys(&self) -> bool {
         self.key_mode != "classic"
-    }
-    pub fn actions(&self) -> Vec<QuickAction> {
-        match &self.actions {
-            Some(a) if !a.is_empty() => a.iter().take(MAX_ACTIONS).cloned().collect(),
-            _ => default_actions(),
-        }
     }
     /// "system" (follow Windows, the default), "dark" or "light".
     pub fn theme_mode(&self) -> &str {
@@ -639,3 +680,4 @@ mod tests {
         assert_eq!(hex_color((79, 209, 197)), "#4FD1C5");
     }
 }
+

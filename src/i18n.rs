@@ -32,7 +32,346 @@ pub fn trf(s: &str, args: &[(&str, &str)]) -> String {
     out
 }
 
+/// What the voice helper says, in the current language. Its messages are put together from ready words
+/// and names ("Громкость 40%"), so they are recognised by their shape here, in one place; what is not
+/// ours (an answer of the AI) stays as it is.
+pub fn say(s: &str) -> String {
+    if is_en() { say_en(s) } else { s.to_string() }
+}
+
+fn say_en(s: &str) -> String {
+    static SHAPES: std::sync::OnceLock<Vec<(regex::Regex, Vec<char>, &str)>> = std::sync::OnceLock::new();
+    if !s.chars().any(|c| ('А'..='я').contains(&c)) {
+        return s.to_string();
+    }
+    if let Some((_, en)) = SAY.iter().chain(TABLE).find(|(ru, _)| *ru == s) {
+        return (*en).to_string();
+    }
+    let shapes = SHAPES.get_or_init(|| {
+        SAY_SHAPES
+            .iter()
+            .map(|(ru, en)| {
+                // "{a}" stands for any words, "{0}"–"{9}" for a number
+                let (mut re, mut names, mut rest) = (String::from("(?s)^"), Vec::new(), *ru);
+                while let Some(i) = rest.find('{') {
+                    re += &regex::escape(&rest[..i]);
+                    let name = rest[i + 1..].chars().next().unwrap_or('a');
+                    re += if name.is_ascii_digit() { r"(-?\d+)" } else { "(.+?)" };
+                    names.push(name);
+                    rest = &rest[i + 3..];
+                }
+                re += &regex::escape(rest);
+                re.push('$');
+                (regex::Regex::new(&re).expect("a shape"), names, *en)
+            })
+            .collect()
+    });
+    for (re, names, en) in shapes {
+        if let Some(c) = re.captures(s) {
+            // a part may be ours too: "Не расслышал: {an error}"
+            let parts: Vec<(char, String)> = names.iter().enumerate().map(|(i, n)| (*n, say_en(&c[i + 1]))).collect();
+            let (mut out, mut rest) = (String::new(), *en);
+            while let Some(i) = rest.find('{') {
+                out += &rest[..i];
+                let name = rest[i + 1..].chars().next().unwrap_or('a');
+                out += parts.iter().find(|p| p.0 == name).map_or("", |p| p.1.as_str());
+                rest = &rest[i + 3..];
+            }
+            return out + rest;
+        }
+    }
+    for sep in ["\n", " · ", "; "] {
+        if s.contains(sep) {
+            return s.split(sep).map(say_en).collect::<Vec<_>>().join(sep);
+        }
+    }
+    s.to_string()
+}
+
+const SAY: &[(&str, &str)] = &[
+    ("«Открой его» — открою, «запусти его» — запущу", "Say “open it” or “run it”"),
+    ("Помню:", "I remember:"),
+    ("Ничего не отметил", "Ticked nothing"),
+    ("Остановил решение", "Stopped solving"),
+    ("Остановился", "Stopped"),
+    ("Хорошо, не делаю. Скажи, что сделать", "OK, I won't. Tell me what to do"),
+    ("Думаю…", "Thinking…"),
+    ("Решаю…", "Solving…"),
+    ("Смотрю на экран…", "Looking at the screen…"),
+    ("Не получилось снять экран", "Couldn't capture the screen"),
+    ("Не понял ответ нейросети", "Couldn't understand the AI's reply"),
+    ("Продолжить", "Continue"),
+    ("Стоп", "Stop"),
+    ("Да", "Yes"),
+    ("Нет", "No"),
+    ("Стереть", "Erase"),
+    ("Не отправлять", "Don't submit"),
+    ("Хорошо, не стираю", "OK, not erasing"),
+    ("Хорошо, не нажимаю", "OK, not pressing"),
+    ("Тест решён ✓", "Test solved ✓"),
+    ("Тест решён.", "Test solved."),
+    ("ещё думаю", "still thinking"),
+    ("Не понял, как это сделать. Скажи иначе или по шагам", "I didn't get how to do that. Say it differently or step by step"),
+    ("Пока нечего повторять", "Nothing to repeat yet"),
+    ("Таймеров нет", "No timers"),
+    ("Таймер отменён", "Timer cancelled"),
+    ("Теперь после команды жду имя", "Now I wait for the name after a command"),
+    ("Сначала спроси «где тут …»", "First ask “where is …”"),
+    ("Нечего убирать", "Nothing to remove"),
+    ("Убрал", "Removed"),
+    ("Экран чистый", "The screen is clean"),
+    ("Рисунков нет", "No drawings"),
+    ("Обычный цвет", "Usual colour"),
+    ("Так?", "Like this?"),
+    ("Встала на место", "Back in its place"),
+    ("Здесь?", "Here?"),
+    ("Закрепил", "Pinned"),
+    ("Открепил", "Unpinned"),
+    ("Пока нечего показать", "Nothing to show yet"),
+    ("Память и так пуста", "The memory is empty already"),
+    ("Всё забыл", "Forgot everything"),
+    ("Начинаем с чистого листа", "Starting afresh"),
+    ("Ищу вкладку…", "Looking for the tab…"),
+    ("Голосом я ничего не печатал. Стереть весь текст в поле? Скажи «да» или «нет»", "I haven't typed anything by voice. Erase all the text in the field? Say “yes” or “no”"),
+    ("Стёр", "Erased"),
+    ("Крупно, на весь экран", "Large, across the whole screen"),
+    ("Обычный размер", "Usual size"),
+    ("Включаю…", "Playing…"),
+    ("Сначала скажи «покажи кнопки»", "First say “show the buttons”"),
+    ("Не нашёл проектов (список Unity Hub пуст)", "No projects found (the Unity Hub list is empty)"),
+    ("Ищу проект…", "Looking for the project…"),
+    ("Составляет план", "Makes a plan"),
+    ("Задаёт тебе вопрос в своём окне", "Asks you a question in its window"),
+    ("Работает", "Working"),
+    ("работает", "working"),
+    ("запускается", "starting"),
+    ("закончил · ждёт следующего", "done · waiting for the next one"),
+    ("ждёт твоего разрешения", "waits for your permission"),
+    ("в Загрузках", "in Downloads"),
+    ("в Документах", "in Documents"),
+    ("на рабочем столе", "on the desktop"),
+    ("Блокноте", "Notepad"),
+    ("Не нашёл рабочий стол", "The desktop folder was not found"),
+    ("Не получилось подобрать имя", "Couldn't pick a name"),
+    ("Нарисовал", "Drawn"),
+    ("Батареи нет — компьютер работает от сети", "No battery — the computer runs on mains power"),
+    ("на компьютере", "on this computer"),
+    ("распознал Gemini", "heard by Gemini"),
+    ("Пока ничего не помню. Скажи «запомни, что …»", "I remember nothing yet. Say “remember that …”"),
+    ("взял мышь", "the mouse was taken"),
+    ("нет такого элемента", "no such element"),
+    ("не проверил", "not checked"),
+    ("не уверен, что отметилось", "not sure it got ticked"),
+    ("страница не переходит дальше", "the page doesn't go on"),
+    ("кнопка перехода не сработала", "the next button didn't work"),
+    ("Не нашёл задания на экране", "No task found on the screen"),
+    ("Не нахожу, куда идти дальше. Нажми сам «Далее» (или что нужно) и «Продолжить»", "I can't find the way on. Press “Next” (or what's needed) yourself, then “Continue”"),
+    ("Продолжаю…", "Going on…"),
+    ("Пауза. Сделай своё (отметь, впиши, нажми «Далее») и нажми «Продолжить» — F9 или «продолжай» тоже", "Paused. Do your part (tick, fill in, press “Next”), then press “Continue” — F9 works too"),
+    ("Браузер не открыт", "No browser is open"),
+    ("Claude Code не установлен", "Claude Code is not installed"),
+    ("Claude Code не ответил", "Claude Code gave no reply"),
+    ("Claude Code не справился", "Claude Code couldn't do it"),
+    ("Заблокировать компьютер?", "Lock the computer?"),
+    ("Забыть всё, что я помню о тебе?", "Forget everything I remember about you?"),
+    ("Выключить компьютер?", "Shut down the computer?"),
+    ("Перезагрузить компьютер?", "Restart the computer?"),
+    ("Перевести компьютер в сон?", "Put the computer to sleep?"),
+    ("Выйти из системы?", "Sign out of Windows?"),
+    ("Удалить выделенное?", "Delete the selection?"),
+    ("Отправить?", "Send it?"),
+    ("Отдать задачу Claude? Он сам создаст и изменит файлы", "Give the task to Claude? It will create and change files by itself"),
+    ("Уже на паузе", "Already paused"),
+    ("Этот плеер не даёт перемотать на время", "This player can't jump to a time"),
+    ("Уже играет", "Already playing"),
+    ("Играю", "Playing"),
+    ("Не включилось: на странице нечего играть. Скажи, что включить — «включи песню …» или «включи на саундклауде …»", "Nothing started: there is nothing to play on the page. Say what to play — “play the song …”"),
+    ("Здесь так не умею: открой окно звонка", "I can't do that here: open the call window"),
+    ("Сейчас ничего не играет", "Nothing is playing now"),
+    ("Сейчас ничего не играет — не от чего искать похожее", "Nothing is playing now — nothing to find similar music to"),
+    ("Не получилось узнать громкость", "Couldn't read the volume"),
+    ("Не получилось поменять громкость", "Couldn't change the volume"),
+    ("Ярче", "Brighter"),
+    ("Темнее", "Dimmer"),
+    ("Удалено", "Deleted"),
+    ("Отправлено", "Sent"),
+    ("Открываю", "Opening"),
+    ("Готово", "Done"),
+    ("Ты взял мышь — не нажимаю", "You took the mouse — not pressing"),
+    ("Ты взял мышь — не пишу", "You took the mouse — not typing"),
+    ("Ты двигал мышь — не нажимаю", "You moved the mouse — not pressing"),
+    ("Слушаю — просто говори. Ещё раз нажми — выключить", "Listening — just speak. Press again to switch off"),
+    ("Больше не слушаю", "Not listening any more"),
+    ("Windows не даёт программам слушать микрофон.", "Windows doesn't let programs use the microphone."),
+    ("Слушаю. Для быстрого распознавания без интернета скачай модель: настройки → Помощник.", "Listening. For quick recognition without the internet, see settings → Voice and helper."),
+    ("Нажми «Записать» и скажи имя пять раз", "Press “Record” and say the name five times"),
+    ("Обычный фон", "Usual background"),
+    ("Фон поменял. Так?", "Background changed. Like this?"),
+    ("Значок перекрасил", "The helper has a new colour"),
+    ("Значок теперь такой", "The helper looks like this now"),
+    ("Встал на место", "Back in its place"),
+    ("Я здесь", "I'm here"),
+    ("Всё как по умолчанию", "Everything is back to default"),
+    ("Нечего возвращать. Нужно Ctrl+Z в окне — скажи «отмени»", "Nothing to take back. For Ctrl+Z in the window say “undo”"),
+    ("Отменил (Ctrl+Z)", "Undone (Ctrl+Z)"),
+    ("Вернул цвет", "The colour is back"),
+    ("Вернул на место", "Back in its place"),
+    ("Не получилось вернуть громкость", "Couldn't restore the volume"),
+    ("Стёр написанное", "Erased what was typed"),
+    ("Ищу файл…", "Looking for the file…"),
+    ("Какой файл открыть?", "Which file should I open?"),
+    ("Для таких задач нужен Claude Code — он не установлен", "Such tasks need Claude Code — it is not installed"),
+    ("Claude берётся за задачу…", "Claude is taking the task…"),
+    ("Не нашёл это на экране", "Couldn't find it on the screen"),
+    ("Здесь", "Here"),
+    ("«нажми туда» — нажму", "say “press it” and I will"),
+    ("«убери рисунок» — сотру", "say “clear the drawing” to remove it"),
+    ("Рисую…", "Drawing…"),
+    ("Нейросеть не нарисовала — попробуй сказать иначе", "The AI didn't draw it — try saying it differently"),
+    ("Ищу кнопку лайка…", "Looking for the like button…"),
+    ("Лайк уже стоит", "Already liked"),
+    ("Не нашёл кнопку лайка — открой страницу видео или трека (и войди в аккаунт)", "No like button found — open the video or track page (and sign in)"),
+    ("Остановил", "Stopped"),
+    ("⏰ Время вышло", "⏰ Time is up"),
+    ("Ищу на экране…", "Looking on the screen…"),
+    ("Ищу поле…", "Looking for the field…"),
+    ("Ищу кнопки…", "Looking for the buttons…"),
+    ("В этом окне Windows не видит кнопок", "Windows sees no buttons in this window"),
+    ("Не вижу, куда писать: нажми на поле или скажи «нажми на поле поиска»", "I can't see where to type: click the field or say “click the search field”"),
+    ("Скажи номер", "Say the number"),
+    ("нажать", "press"),
+    ("прокрутить", "scroll"),
+    ("следующий шаг", "next step"),
+];
+
+/// The first one that fits is taken: longer ones go before shorter ones.
+const SAY_SHAPES: &[(&str, &str)] = &[
+    ("→ {a}", "→ {a}"),
+    ("{a}: нет ключа или программы", "{a}: no key or program"),
+    ("Теперь отвечает {a}", "{a} answers now"),
+    ("Тест решён. Проверь: {a}", "Test solved. Check: {a}"),
+    ("Тест решён. {a}", "Test solved. {a}"),
+    ("ещё думаю ({0} с)", "still thinking ({0} s)"),
+    ("долго, но работаю ({0} с)", "slow, but working ({0} s)"),
+    ("почти… задача непростая ({0} с)", "almost… it's a hard one ({0} s)"),
+    ("После команды слушаю без имени {0} с", "After a command I listen {0} s without the name"),
+    ("Осталось нажать «{a}» — сделай это сам", "Only “{a}” is left to press — do it yourself"),
+    ("Осталось шагов: {0}", "Steps left: {0}"),
+    ("Остался {0} шаг", "{0} step left"),
+    ("Осталось {a}", "{a} left"),
+    ("Запомнил: {a}", "Remembered: {a}"),
+    ("Не нашёл в памяти «{a}»", "Nothing about “{a}” in the memory"),
+    ("Забыл ({0})", "Forgot ({0})"),
+    ("Забыл: {a}", "Forgot: {a}"),
+    ("Текст {a} px («верни обратно» — как было)", "Text {a} px (“undo” — as it was)"),
+    ("Текст {a} px. Так?", "Text {a} px. Like this?"),
+    ("Создал папку «{a}» {b}", "Created the folder “{a}” {b}"),
+    ("Создал {a} на рабочем столе и открыл", "Created {a} on the desktop and opened it"),
+    ("Создал {a} в Документах и открыл", "Created {a} in Documents and opened it"),
+    ("Создал {a} в Загрузках и открыл", "Created {a} in Downloads and opened it"),
+    ("Создал {a} на рабочем столе. {b}", "Created {a} on the desktop. {b}"),
+    ("Создал {a} в Документах. {b}", "Created {a} in Documents. {b}"),
+    ("Создал {a} в Загрузках. {b}", "Created {a} in Downloads. {b}"),
+    ("Не получилось создать файл: {a}", "Couldn't create the file: {a}"),
+    ("Не получилось запустить {a}", "Couldn't start {a}"),
+    ("Не получилось открыть {a}", "Couldn't open {a}"),
+    ("Номера {0} нет", "There is no number {0}"),
+    ("{a} Скажи «да» или «нет»", "{a} Say “yes” or “no”"),
+    ("Не понял, какой проект: «{a}»", "Which project? I heard “{a}”"),
+    ("«{a}»: открываю {b} и {c}", "“{a}”: opening {b} and {c}"),
+    ("«{a}»: открываю {b}", "“{a}”: opening {b}"),
+    ("Читает {a}", "Reads {a}"),
+    ("Создаёт {a}", "Creates {a}"),
+    ("Правит {a}", "Edits {a}"),
+    ("Выполняет: {a}", "Runs: {a}"),
+    ("Ищет в файлах: {a}", "Searches the files: {a}"),
+    ("Ищет в интернете: {a}", "Searches the web: {a}"),
+    ("Открывает страницу {a}", "Opens the page {a}"),
+    ("Поручил помощнику: {a}", "Gave to a helper: {a}"),
+    ("Работает: {a}", "Working: {a}"),
+    ("Задача: {a}", "Task: {a}"),
+    ("⚠ Разреши в окне Claude Code: {a}", "⚠ Allow it in the Claude Code window: {a}"),
+    ("Запускаю {a}", "Starting {a}"),
+    ("Открываю {a} в {b}", "Opening {a} in {b}"),
+    ("Не нашёл программу «{a}»", "Program “{a}” not found"),
+    ("Заряд {0}%, заряжается", "Battery {0}%, charging"),
+    ("Заряд {0}%", "Battery {0}%"),
+    ("…и ещё {0}", "…and {0} more"),
+    ("Пауза — ты взял мышь. {a}, следующий: {b}. F9 или «продолжай» — дальше", "Paused — you took the mouse. {a}, next: {b}. F9 to go on"),
+    ("Пауза: {a}. Потом нажми «Продолжить» (или F9)", "Paused: {a}. Then press “Continue” (or F9)"),
+    ("Не могу добраться до «{a}» (закрыто или за краем). Нажми сам и «Продолжить»", "I can't reach “{a}” (covered or off the edge). Press it yourself, then “Continue”"),
+    ("Вопрос {0}: решаю…", "Question {0}: solving…"),
+    ("Ответ: {a}. Отмечаю…", "Answer: {a}. Ticking…"),
+    ("не добрался до «{a}»", "couldn't reach “{a}”"),
+    ("не отметился «{a}»", "“{a}” didn't get ticked"),
+    ("Решил {0} вопрос: {a}", "Solved {0} question: {a}"),
+    ("Решил {0} вопроса: {a}", "Solved {0} questions: {a}"),
+    ("Решил {0} вопросов: {a}", "Solved {0} questions: {a}"),
+    ("Проверь: {a}", "Check: {a}"),
+    ("Закрыл вкладку {a}", "Closed the tab {a}"),
+    ("Не нашёл вкладку {a}", "Tab {a} not found"),
+    ("«{a}» — не проект Unity", "“{a}” is not a Unity project"),
+    ("Не нашёл Unity {a}", "Unity {a} not found"),
+    ("Закрыть «{a}»?", "Close “{a}”?"),
+    ("Нажать «{a}»?", "Press “{a}”?"),
+    ("Назад на {a}", "Back {a}"),
+    ("Вперёд на {a}", "Forward {a}"),
+    ("На {0}:{1}", "To {0}:{1}"),
+    ("Уже играет: {a}", "Already playing: {a}"),
+    ("Играю: {a}", "Playing: {a}"),
+    ("Не нашёл открытое окно «{a}»", "No open window “{a}” found"),
+    ("Не нашёл поле «{a}»", "Field “{a}” not found"),
+    ("Не нашёл «{a}» на рабочем столе, в Документах и Загрузках. Как он называется или где лежит?", "“{a}” is not on the desktop, in Documents or Downloads. What is it called or where is it?"),
+    ("Не нашёл «{a}» на экране", "“{a}” not found on the screen"),
+    ("Не нашёл «{a}»", "“{a}” not found"),
+    ("Открываю: {a}", "Opening: {a}"),
+    ("Ищу: {a}", "Searching: {a}"),
+    ("Включаю: {a}", "Playing: {a}"),
+    ("Ищу на SoundCloud: {a}", "Searching SoundCloud: {a}"),
+    ("Включаю похожее на «{a}»", "Playing something like “{a}”"),
+    ("Сейчас {a}", "It's {a}"),
+    ("Закрываю: {a}", "Closing: {a}"),
+    ("Громкость {0}%, как было", "Volume {0}%, as before"),
+    ("Громкость {0}%", "Volume {0}%"),
+    ("Яркость {0}%", "Brightness {0}%"),
+    ("Переключаюсь: {a}", "Switching to: {a}"),
+    ("Ищу на странице: {a}", "Finding on the page: {a}"),
+    ("Нажал: {a}", "Pressed: {a}"),
+    ("Написал: {a}", "Typed: {a}"),
+    ("{0} ч {1} мин {2} с", "{0} h {1} min {2} s"),
+    ("{0} ч {1} мин", "{0} h {1} min"),
+    ("{0} мин {1} с", "{0} min {1} s"),
+    ("{0} ч", "{0} h"),
+    ("{0} мин", "{0} min"),
+    ("{0} с", "{0} s"),
+    ("{a} · на паузе", "{a} · paused"),
+    ("Слушаю только после «{a}»", "Listening only after “{a}”"),
+    ("Скажи «{a}» — {0} из {1}", "Say “{a}” — {0} of {1}"),
+    ("Ещё раз: «{a}» — {0} из {1}", "Once more: “{a}” — {0} of {1}"),
+    ("Готово. Скажи «{a}» и говори", "Ready. Say “{a}” and speak"),
+    ("Играет звук — начинай с «{a}» или держи правый Shift", "Sound is playing — start with “{a}” or hold the right Shift"),
+    ("Фон: {0} % прозрачности", "Background: {0} % transparent"),
+    ("Вернул размер: {0} px", "The size is back: {0} px"),
+    ("✓ Готово: {a}", "✓ Done: {a}"),
+    ("Задача не сделана: {a}", "The task was not done: {a}"),
+    ("Не расслышал: {a}", "Didn't catch that: {a}"),
+    ("На экране этого нет. {a}", "It's not on the screen. {a}"),
+    ("Не вышло {a} — на экране ничего не поменялось. Скажи, как сделать иначе", "Couldn't {a} — nothing changed on the screen. Tell me how to do it differently"),
+    ("Понял, не то. Что нужно было сделать на «{a}»? Запомню", "Got it, that's wrong. What should “{a}” have done? I'll remember"),
+    ("Напомню «{a}» через {b}", "I'll remind you “{a}” in {b}"),
+    ("Таймер через {a}", "Timer in {a}"),
+    ("⏰ Напоминание: {a}", "⏰ Reminder: {a}"),
+    ("нажать «{a}»", "press “{a}”"),
+    ("нажать {0}", "press {0}"),
+    ("написать «{a}»", "type “{a}”"),
+    ("открыть {a}", "open {a}"),
+    ("найти «{a}»", "find “{a}”"),
+    ("включить «{a}»", "play “{a}”"),
+    ("закрыть вкладку {a}", "close the tab {a}"),
+];
+
 const TABLE: &[(&str, &str)] = &[
+    ("Nortex Assist · слушаю", "Nortex Assist · listening"),
     ("\n… (файл обрезан)", "\n… (file truncated)"),
     ("Открыть", "Open"),
     ("Настройки", "Settings"),
@@ -168,6 +507,7 @@ const TABLE: &[(&str, &str)] = &[
     ("Снимок экрана готов.", "Screenshot ready."),
     ("Сократи ответ до самого главного.", "Shorten the answer to the essentials."),
     ("Уточни ответ", "Follow up"),
+    ("Спроси — проверю в интернете", "Ask — I'll check the web"),
     ("Что нового в {v}", "What's new in {v}"),
     ("Это не похоже на ключ: он одним словом, без пробелов.", "This does not look like a key: it is one word, without spaces."),
     ("вопрос по выделенному тексту", "a question about the selected text"),
@@ -180,6 +520,7 @@ const TABLE: &[(&str, &str)] = &[
     ("Выделенный текст", "Selected text"),
     ("Голос — зажми", "Voice: hold"),
     ("Занято другой программой — нажми и выбери другое", "Taken by another program: click and pick another"),
+    ("Клавиши {keys} заняты другой программой (может, запущена вторая копия Nortex). Настройки → Клавиши", "Keys {keys} are taken by another program (maybe a second copy of Nortex is running). Settings → Keys"),
     ("На ноутбуке F-клавиши иногда нажимаются с Fn", "On a laptop F keys may need Fn"),
     ("Перестанет печататься в других программах", "Will stop typing in other programs"),
     ("Повторить запрос", "Repeat the request"),
@@ -248,4 +589,51 @@ const TABLE: &[(&str, &str)] = &[
     ("{name}: вход в аккаунт слетел. Открой эту программу и войди заново.", "{name}: you were signed out. Open that program and sign in again."),
     ("{name}: лимит по подписке закончился. Подожди или выбери другую нейросеть.", "{name}: the plan's limit is used up. Wait or pick another AI."),
     ("{name}: ваш тариф не даёт так пользоваться этой нейросетью. Нужна платная подписка.", "{name}: your plan does not allow this. A paid plan is needed."),
+    ("Остановить", "Stop"),
+    ("Скачать", "Download"),
+    ("не скачалось — проверь интернет", "download failed — check the internet"),
+    ("не установлено · {n} МБ", "not installed · {n} MB"),
+    ("остановлено", "stopped"),
+    ("скачиваю… {p} % из {n} МБ", "downloading… {p} % of {n} MB"),
+    ("установлено · без интернета", "installed · works offline"),
+    ("Нет, только голосом", "None, by voice only"),
+    ("Правый Shift", "Right Shift"),
+    ("Правый Ctrl", "Right Ctrl"),
+    ("Правый Alt", "Right Alt"),
+    ("пусто", "empty"),
+    ("фактов: {f}", "facts: {f}"),
+    ("фактов: {f} · своих слов: {a}", "facts: {f} · own words: {a}"),
+    ("Alt+W сам поймёт, что спросить: выделенный текст или то, что на экране.", "Alt+W works out what to ask about: the selected text or what is on the screen."),
+    ("Вышла версия {v}", "Version {v} is out"),
+    ("Есть версия {v}: нажми «Обновить» в окне чата.", "Version {v} is out: press Update in the chat window."),
+    ("Не получилось: {e}", "It did not work: {e}"),
+    ("Не понял. Попробуй по-другому: «тема», «ключ», «клавиши»…", "I did not get it. Try another way: “theme”, “key”, “hotkeys”…"),
+    ("Не сейчас", "Not now"),
+    ("Новое: одна клавиша на всё", "New: one key for everything"),
+    ("Обновить", "Update"),
+    ("Перезапущусь сам", "I'll restart by myself"),
+    ("Понятно", "Got it"),
+    ("Попробовать", "Try it"),
+    ("Потом", "Later"),
+    ("Что нового", "What's new"),
+    ("Я обновился до {v}", "I'm updated to {v}"),
+    ("вчера", "yesterday"),
 ];
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_helper_speaks_english() {
+        for (ru, en) in [
+            ("Громкость 40%, как было", "Volume 40%, as before"),
+            ("Думаю…", "Thinking…"),
+            ("Думаю… · ещё думаю (5 с)", "Thinking… · still thinking (5 s)"),
+            ("Создал заметки.txt на рабочем столе и открыл", "Created заметки.txt on the desktop and opened it"),
+            ("Не вышло нажать «Play» — на экране ничего не поменялось. Скажи, как сделать иначе", "Couldn't press “Play” — nothing changed on the screen. Tell me how to do it differently"),
+            ("Напомню «чай» через 5 мин 10 с", "I'll remind you “чай” in 5 min 10 s"),
+            ("Какой-то ответ нейросети.", "Какой-то ответ нейросети."),
+        ] {
+            assert_eq!(super::say_en(ru), en);
+        }
+    }
+}

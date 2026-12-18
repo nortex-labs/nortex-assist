@@ -1,0 +1,917 @@
+// The small windows over the screen: the voice card, drawings, numbers, the mascot, the area picker.
+import { Theme, Field, Thinking, Mascot, Button } from "common.slint";
+
+// The voice card: only the last phrase and what came of it, like a piece of the chat.
+// The words of the user on the right, the mascot and its answer on the left.
+export component VoicePill inherits Window {
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    title: "Nortex Assist — voice";
+    default-font-family: "Segoe UI";
+    width: root.card-w;
+    height: root.card-height;
+    // the size said by voice ("сделай текст больше", "на весь экран")
+    in property <float> zoom: 1;
+    in property <length> card-w: 340px;
+    out property <length> card-height: root.body-y + root.body-h + 8px;
+    in property <int> kind: 1;
+    // what was heard
+    in property <string> heard;
+    // who answered it: "Claude Sonnet · на компьютере"
+    in property <string> by;
+    in property <string> message;
+    // 0 working on it, 1 done, 2 a problem, 3 an answer
+    in property <int> state: 3;
+    in property <color> tint;
+    in property <bool> use-tint;
+    // the background chosen by voice, and how solid it is
+    in property <color> bg;
+    in property <bool> use-bg;
+    in property <float> bg-alpha: 1;
+    in property <bool> pinned;
+    // a question: buttons under the text
+    in property <string> act-text;
+    in property <string> stop-text;
+    // "поверх окон": nothing but the words, in a colour that reads on what is behind
+    in property <bool> plain;
+    in property <bool> on-dark: true;
+    in property <float> plain-alpha: 0.6;
+    // comes in from below when shown
+    in property <bool> on: true;
+    // the mouse rests on it: it must not go away
+    out property <bool> hovered: ta.has-hover || chat-ta.has-hover || root.over-buttons;
+    property <bool> over-buttons;
+    callback act();
+    callback stop();
+    callback open-chat();
+    callback dismiss();
+    // dragged by the mouse: moved by so much, then let go
+    callback drag(length, length);
+    callback dropped();
+
+    property <length> fs: 14px * root.zoom;
+    property <length> left: root.plain ? 4px : 42px;
+    property <length> pad: root.plain ? 0px : 12px;
+    property <length> room: root.card-w - root.left - 2 * root.pad - 6px;
+    property <length> text-w: root.plain ? root.room : min(root.room, max(measure.preferred-width + (root.state == 0 ? 30px * root.zoom : 2px), root.by != "" || root.pinned || root.act-text != "" ? 200px : 24px));
+    property <bool> long: card-text.preferred-height > card-text.height + 2px;
+    property <bool> foot: !root.plain && (root.long || root.by != "" || root.pinned) && root.state != 0;
+    property <length> body-y: root.heard != "" && !root.plain ? 34px * min(root.zoom, 1.6) + 8px : 4px;
+    property <length> body-h: card-text.height + (root.plain ? 0px : 18px) + (root.foot ? 22px : 0px) + (root.act-text != "" ? 40px : 0px);
+    property <color> ink: root.plain ? (root.on-dark ? #ffffff : #000000).with-alpha(root.plain-alpha) : root.use-tint ? root.tint : Theme.fg;
+    property <color> paper: (root.use-bg ? root.bg : Theme.surface).with-alpha(root.bg-alpha);
+
+    // how wide the words are on one line
+    measure := Text { visible: false; text: root.message; font-size: root.fs; width: self.preferred-width; height: self.preferred-height; }
+
+    Rectangle {
+        y: root.on ? 0px : 14px;
+        height: root.height;
+        opacity: root.on ? 1 : 0;
+        animate y { duration: 240ms; easing: cubic-bezier(0.34, 1.4, 0.64, 1); }
+        animate opacity { duration: 140ms; }
+        ta := TouchArea {
+            property <bool> dragged;
+            mouse-cursor: self.dragged ? MouseCursor.grabbing : MouseCursor.default;
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down { self.dragged = false; }
+                if e.kind == PointerEventKind.up && self.dragged { root.dropped(); }
+            }
+            moved => {
+                if self.pressed && (self.dragged || abs(self.mouse-x - self.pressed-x) > 4px || abs(self.mouse-y - self.pressed-y) > 4px) {
+                    self.dragged = true;
+                    root.drag(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                }
+            }
+            clicked => { if !self.dragged { root.dismiss(); } }
+        }
+        if root.heard != "" && !root.plain: Rectangle {
+            property <length> f: 13px * min(root.zoom, 1.6);
+            width: min(phrase.preferred-width + 26px, root.card-w - 52px);
+            x: root.card-w - self.width - 6px;
+            y: 4px;
+            height: 30px * min(root.zoom, 1.6);
+            border-radius: 14px;
+            border-bottom-right-radius: 4px;
+            background: Theme.solid;
+            phrase := Text {
+                x: 13px;
+                width: parent.width - 26px;
+                height: parent.height;
+                text: root.heard;
+                color: Theme.solid-ink;
+                font-size: parent.f;
+                vertical-alignment: center;
+                overflow: TextOverflow.elide;
+            }
+        }
+        if !root.plain: Rectangle {
+            x: root.left;
+            y: root.body-y;
+            width: root.text-w + 2 * root.pad;
+            height: root.body-h;
+            border-radius: 14px;
+            border-bottom-left-radius: 4px;
+            background: root.paper;
+            border-width: 1px;
+            border-color: Theme.line-strong;
+        }
+        if !root.plain: Mascot {
+            x: 4px;
+            y: root.body-y + root.body-h - self.height;
+            size: 32px;
+            kind: root.kind;
+            busy: root.state == 0;
+        }
+        // done / a problem: a small sign on the mascot's shoulder
+        if !root.plain && (root.state == 1 || root.state == 2): Rectangle {
+            x: 25px;
+            y: root.body-y + root.body-h - 36px;
+            width: 14px;
+            height: 14px;
+            border-radius: 7px;
+            background: root.state == 1 ? #2fa865 : #e08a1e;
+            Text {
+                text: root.state == 1 ? "✓" : "!";
+                color: white;
+                font-size: 10px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        card-text := Text {
+            x: root.left + root.pad;
+            y: root.body-y + (root.plain ? 0px : 9px);
+            width: root.text-w;
+            // five lines at most: the rest is in the chat
+            height: min(self.preferred-height, root.fs * 1.34 * 5);
+            text: root.message;
+            color: root.ink;
+            font-size: root.fs;
+            font-weight: root.plain ? 600 : 400;
+            wrap: TextWrap.word-wrap;
+            overflow: TextOverflow.elide;
+        }
+        // working on it: dots after the words, when there is room on the line
+        if root.state == 0 && !root.plain && measure.preferred-width + 30px * root.zoom <= root.room: Thinking {
+            x: card-text.x + measure.preferred-width + 5px;
+            y: card-text.y;
+            width: 24px * root.zoom;
+            height: card-text.height;
+            text: "";
+            size: root.fs * 0.8;
+            color: root.ink;
+        }
+        chat-ta := TouchArea {
+            x: root.left + root.pad;
+            y: root.body-y + card-text.height + 11px;
+            width: root.long ? 130px : 0px;
+            height: root.foot ? 18px : 0px;
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { root.open-chat(); }
+        }
+        if root.foot: Text {
+            x: root.left + root.pad;
+            y: root.body-y + card-text.height + 11px;
+            width: root.text-w;
+            text: root.long ? "Целиком — в чате" : root.pinned ? "Закреплено" : root.by;
+            color: root.long ? Theme.accent-text : Theme.muted;
+            font-size: 12px;
+            overflow: TextOverflow.elide;
+        }
+        if root.foot && root.long && root.by != "": Text {
+            x: root.left + root.pad + 112px;
+            y: root.body-y + card-text.height + 11px;
+            width: root.text-w - 112px;
+            text: root.by;
+            color: Theme.muted;
+            font-size: 12px;
+            horizontal-alignment: right;
+            overflow: TextOverflow.elide;
+        }
+        if root.act-text != "" && !root.plain: HorizontalLayout {
+            x: root.left + root.pad;
+            y: root.body-y + root.body-h - 39px;
+            height: 30px;
+            spacing: 8px;
+            alignment: start;
+            Button { height: 30px; primary: true; text: root.act-text; clicked => { root.act(); } }
+            if root.stop-text != "": Button { height: 30px; text: root.stop-text; clicked => { root.stop(); } }
+        }
+    }
+}
+
+// Drawings over every window: rings around places, shapes and words drawn on request.
+// The canvas is 1000 units high and `vw` wide (the screen's proportions).
+// `x0`–`x1`: where the shape is across the screen (0–1): it is drawn from left to right, `delay` ms
+// after the ones before it, when `fresh`.
+export struct InkShape { d: string, color: color, width: float, fill: bool, vw: float, vh: float, x0: float, x1: float, fresh: bool, delay: int }
+// `hint`: the mascot's own words by a mark, handwritten
+export struct InkText { x: float, y: float, text: string, color: color, size: float, hint: bool, fresh: bool }
+
+// The cross in the corner of a drawing: clicked, that drawing is gone.
+export component InkClose inherits Window {
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    title: "Nortex Assist — erase";
+    width: 26px;
+    height: 26px;
+    callback erase();
+    Rectangle {
+        border-radius: 13px;
+        background: ta.has-hover ? #e5484d : #1c1d22d0;
+        border-width: 1px;
+        border-color: #ffffff70;
+        Text {
+            text: "✕";
+            color: #ffffff;
+            font-size: 12px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.erase(); }
+        }
+    }
+}
+
+export component InkOverlay inherits Window {
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    title: "Nortex Assist — drawing";
+    default-font-family: "Segoe UI";
+    in property <float> vw: 1778;
+    in property <[InkShape]> shapes;
+    in property <[InkText]> texts;
+    // the mascot stands by what it shows (canvas units: its left bottom corner)
+    in property <bool> guide;
+    in property <int> guide-kind: 1;
+    in property <float> guide-x;
+    in property <float> guide-y;
+    property <float> k: root.height / 1000px;
+    for s in root.shapes: Rectangle {
+        // the pen moves: the shape opens from left to right, then nothing is redrawn any more
+        property <float> pen: s.fresh ? 0 : 1;
+        animate pen { duration: 420ms; delay: s.delay * 1ms; easing: ease-in-out; }
+        init => { self.pen = 1; }
+        x: 0;
+        y: 0;
+        width: self.pen >= 1 ? root.width : root.width * (s.x0 + (s.x1 - s.x0) * self.pen);
+        height: root.height;
+        clip: true;
+        Path {
+            x: 0;
+            y: 0;
+            width: root.width;
+            height: root.height;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: s.vw;
+            viewbox-height: s.vh;
+            commands: s.d;
+            stroke: s.color;
+            stroke-width: s.width * (root.height / 1px) / s.vh * 1px;
+            stroke-line-cap: round;
+            fill: s.fill ? s.color.transparentize(0.55) : transparent;
+        }
+    }
+    for t in root.texts: Rectangle {
+        property <float> seen: t.fresh ? 0 : 1;
+        animate seen { duration: 220ms; delay: 500ms; }
+        init => { self.seen = 1; }
+        opacity: self.seen;
+        x: t.x * root.k * 1px - 10px;
+        y: t.y * root.k * 1px - 5px;
+        width: word.preferred-width + 20px;
+        height: word.preferred-height + 10px;
+        border-radius: 12px;
+        background: #16161ce6;
+        word := Text {
+            x: 10px;
+            y: 5px;
+            text: t.text;
+            color: t.color;
+            font-family: t.hint ? "Segoe Print" : "Segoe UI";
+            font-size: t.size * root.k * 1px;
+            font-weight: t.hint ? 400 : 700;
+        }
+    }
+    // it jumps in once and then stands still: this window is as big as the screen
+    if root.guide: Mascot {
+        property <float> up: 0;
+        animate up { duration: 420ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1); }
+        init => { self.up = 1; }
+        size: 46px;
+        kind: root.guide-kind;
+        x: root.guide-x * root.k * 1px;
+        y: root.guide-y * root.k * 1px - self.height * self.up;
+        opacity: min(1, self.up * 2);
+    }
+}
+
+// What Claude Code is doing in its window, in a few words, at the bottom right.
+export component TaskCard inherits Window {
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    title: "Nortex Assist — task";
+    default-font-family: "Segoe UI";
+    width: 360px;
+    height: min(body.preferred-height, 150px) + 62px;
+    // 0 working, 1 waiting for the user, 2 done, 3 a problem
+    in property <int> state;
+    in property <string> status;
+    in property <string> body-text;
+    callback dismiss();
+    Rectangle {
+        x: 2px;
+        y: 2px;
+        width: parent.width - 4px;
+        height: parent.height - 4px;
+        border-radius: 14px;
+        background: Theme.pop;
+        border-width: root.state == 1 ? 2px : 1px;
+        border-color: root.state == 1 ? Theme.warn : Theme.line-strong;
+        Rectangle {
+            x: 14px;
+            y: 15px;
+            width: 9px;
+            height: 9px;
+            border-radius: 4.5px;
+            background: root.state == 2 ? Theme.ok : root.state == 1 ? Theme.warn : root.state == 3 ? Theme.danger : Theme.accent;
+            opacity: root.state == 0 ? 0.35 + 0.65 * Math.abs(Math.sin(animation-tick() / 1ms * 0.15deg)) : 1;
+        }
+        Text {
+            x: 30px;
+            y: 10px;
+            width: parent.width - 44px;
+            text: "Claude Code · " + root.status;
+            color: Theme.fg;
+            font-size: 12px;
+            font-weight: 600;
+            overflow: TextOverflow.elide;
+        }
+        Rectangle {
+            clip: true;
+            x: 14px;
+            y: 34px;
+            width: parent.width - 28px;
+            height: parent.height - 44px;
+            body := Text {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: self.preferred-height;
+                text: root.body-text;
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: TextWrap.word-wrap;
+            }
+        }
+        TouchArea {
+            clicked => { root.dismiss(); }
+        }
+    }
+}
+
+// Numbers over what can be clicked in a window ("покажи кнопки"): saying a number clicks it.
+// `x`, `y`: the top left corner of the button.
+export struct LabelPos { x: length, y: length, n: int }
+
+export component LabelsOverlay inherits Window {
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    title: "Nortex Assist — numbers";
+    default-font-family: "Segoe UI";
+    in property <[LabelPos]> labels;
+    // the number said: green for a moment, the others fade
+    in property <int> picked;
+    for l in root.labels: Rectangle {
+        property <bool> me: root.picked == l.n;
+        width: max(18px, num.preferred-width + 8px);
+        height: 18px;
+        x: clamp(l.x - 6px, 0px, root.width - self.width);
+        y: clamp(l.y - 8px, 0px, root.height - self.height);
+        border-radius: 6px;
+        background: self.me ? #2fa865 : #6b5cf0;
+        border-width: 1px;
+        border-color: #ffffffb0;
+        opacity: root.picked > 0 && !self.me ? 0.25 : 1;
+        animate opacity { duration: 120ms; }
+        num := Text {
+            text: l.n;
+            color: white;
+            font-size: 12px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// The mascot by the mouse pointer while it hears the user: a ring that grows with the voice and a
+// small wave. Not on the screen at all while nothing is said.
+export component EarDot inherits Window {
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    title: "Nortex Assist — ear";
+    // 2 hears you, 3 working out the words, 4 thinking
+    in property <int> state: 2;
+    // how loud, 0–1
+    in property <float> level;
+    in property <float> zoom: 1;
+    in property <color> tint: #a99dff;
+    // 0 the program's logo; 1 spider, 2 wisp, 3 hedgehog, 4 robot, 5 bat, 6 owl, 7 cat
+    in property <int> kind: 1;
+    // "поверх окон": only a pale dot
+    in property <bool> quiet;
+    property <length> m: 34px * root.zoom;
+    property <float> loud: min(1, root.level * 1.6);
+    width: root.m + 66px;
+    height: root.m + 14px;
+    if root.quiet: Rectangle {
+        x: 10px;
+        y: 10px;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: #8a8a92.with-alpha(root.state == 2 ? 0.45 + 0.4 * root.loud : 0.4);
+    }
+    if !root.quiet: Rectangle {
+        property <length> r: root.m + 4px + 10px * root.loud;
+        width: self.r;
+        height: self.r;
+        x: (root.m + 14px - self.r) / 2;
+        y: (root.height - self.r) / 2;
+        border-radius: self.r / 2;
+        border-width: 2px;
+        border-color: root.tint.with-alpha(root.state == 2 ? 0.95 : 0.4);
+        animate r { duration: 90ms; }
+    }
+    if !root.quiet: Mascot {
+        x: 7px;
+        y: (root.height - self.height) / 2;
+        size: root.m;
+        kind: root.kind;
+        busy: root.state != 2;
+    }
+    if !root.quiet: Rectangle {
+        x: root.m + 18px;
+        y: (root.height - self.height) / 2;
+        width: 46px;
+        height: 22px;
+        border-radius: 11px;
+        background: Theme.dark ? #14161be6 : #ffffffe6;
+        border-width: 1px;
+        border-color: Theme.line-strong;
+        if root.state == 2: Rectangle {
+            property <float> t: animation-tick() / 1ms;
+            for i in 7: Rectangle {
+                x: 8px + i * 4.5px;
+                width: 2.5px;
+                height: 3px + 13px * root.loud * Math.abs(Math.sin(parent.t * 0.4deg + i * 57deg));
+                y: (parent.height - self.height) / 2;
+                border-radius: 1.2px;
+                background: root.tint;
+            }
+        }
+        if root.state != 2: Thinking {
+            x: 12px;
+            width: 30px;
+            height: parent.height;
+            text: "";
+            size: 12px;
+            color: root.tint;
+        }
+    }
+}
+
+// The name the assistant answers to, and the owner's voice saying it: one window, five dots.
+export component WakeSetup inherits Window {
+    title: "Nortex Assist — имя и голос";
+    default-font-family: "Segoe UI";
+    width: 360px;
+    height: 268px;
+    always-on-top: true;
+    background: Theme.window;
+    in-out property <string> name-text;
+    in property <string> status;
+    in property <bool> recording;
+    // how many times the name is recorded already, of five
+    in property <int> got;
+    in property <float> level;
+    in property <int> kind: 1;
+    callback record(string);
+    callback cancel();
+    VerticalLayout {
+        padding: 18px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 12px;
+            Mascot { size: 44px; kind: root.kind; busy: root.recording; }
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                Text { text: "Как меня звать?"; color: Theme.fg; font-size: 16px; font-weight: 600; }
+                Text { text: "Скажешь имя — я откликнусь"; color: Theme.muted; font-size: 12px; }
+            }
+        }
+        Field { height: 36px; font-size: 14px; text <=> root.name-text; accepted => { root.record(root.name-text); } }
+        HorizontalLayout {
+            height: 30px;
+            alignment: center;
+            spacing: 14px;
+            for i in 5: Rectangle {
+                property <bool> done: i < root.got;
+                property <bool> now: root.recording && i == root.got;
+                width: 22px;
+                y: (parent.height - self.height) / 2;
+                height: 22px;
+                border-radius: 11px;
+                background: self.done ? Theme.solid : transparent;
+                border-width: self.done ? 0px : 2px;
+                border-color: self.now ? Theme.accent : Theme.line-strong;
+                animate background { duration: 200ms; }
+                if self.done: Text { text: "✓"; color: Theme.solid-ink; font-size: 12px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                // the ring of the one being recorded fills with the voice
+                if self.now: Rectangle {
+                    property <length> r: 14px * min(1, root.level * 1.6);
+                    width: self.r;
+                    height: self.r;
+                    border-radius: self.r / 2;
+                    background: Theme.accent;
+                    animate r { duration: 90ms; }
+                }
+            }
+        }
+        Text { height: 34px; text: root.status; color: Theme.muted; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; wrap: TextWrap.word-wrap; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            Button { text: "Отмена"; clicked => { root.cancel(); } }
+            Button { text: "Записать"; primary: true; enabled: !root.recording; clicked => { root.record(root.name-text); } }
+        }
+    }
+}
+
+// A chip with an icon and a word on the panel next to a selected area ("Перевести", "Копировать текст").
+component SnipChip inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    callback clicked();
+    height: 30px;
+    width: sl.preferred-width + 44px;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    border-radius: 15px;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.subtle : Theme.line-strong;
+    background: ta.pressed ? Theme.line-strong : ta.has-hover ? Theme.hover : transparent;
+    animate background, border-color { duration: 140ms; }
+    Image {
+        x: 12px;
+        y: (parent.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        source: root.icon;
+        colorize: ta.has-hover ? Theme.fg : Theme.muted;
+    }
+    sl := Text {
+        x: 32px;
+        height: parent.height;
+        text: root.text;
+        color: Theme.fg;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Full-screen area picker: the frozen screenshot of the monitor, the user drags a rectangle over it.
+// After a selection a panel opens next to it: ask about it, translate it, or copy its text.
+export component SnipWindow inherits Window {
+    no-frame: true;
+    always-on-top: true;
+    background: #000000;
+    title: @tr("Nortex Assist — снимок области");
+    default-font-family: "Segoe UI";
+    forward-focus: fs;
+
+    in property <image> shot;
+    in property <float> img-w: 1;
+    in property <float> img-h: 1;
+    // the selection as fractions of the screen (x, y, width, height); a plain click gives the whole screen
+    callback done(float, float, float, float);
+    // a selected area and what to do with it: 0 ask (the text is the question, may be empty),
+    // 1 translate, 2 copy its text
+    callback act(int, string, float, float, float, float);
+    callback cancelled();
+    // the caption of the window behind (empty: no such button) and its button
+    in property <string> window-title;
+    callback whole-window();
+    public function grab-focus() { fs.focus(); }
+    // debug scenes only: a selection as if dragged with the mouse
+    public function demo-select(x: length, y: length, w: length, h: length) {
+        root.ax = x; root.ay = y; root.bx = x + w; root.by = y + h;
+        root.started = true;
+        root.selected = true;
+    }
+    // the panel next to the selection (off when the whole-screen shortcut is used)
+    in property <bool> with-panel: true;
+    property <bool> selected: false;
+    property <string> question;
+    function fire(kind: int) {
+        root.act(kind, root.question, root.sx / root.width, root.sy / root.height, root.sw / root.width, root.sh / root.height);
+    }
+
+    property <length> ax;
+    property <length> ay;
+    property <length> bx;
+    property <length> by;
+    property <bool> dragging: false;
+    property <bool> started: false;
+    property <length> sx: min(root.ax, root.bx);
+    property <length> sy: min(root.ay, root.by);
+    property <length> sw: abs(root.bx - root.ax);
+    property <length> sh: abs(root.by - root.ay);
+    property <bool> intro: false;
+    // a light shade like Google Lens: everything stays readable
+    property <color> dim: #00000059;
+    Timer { interval: 16ms; running: !root.intro; triggered => { root.intro = true; } }
+    property <length> r: min(14px, root.sw / 4, root.sh / 4);
+
+    Image { width: parent.width; height: parent.height; source: root.shot; image-fit: fill; }
+
+    // the shade fades in; the selection is cut out of it with round corners
+    Rectangle { background: root.dim; opacity: root.intro ? 1 : 0; animate opacity { duration: 180ms; easing: ease-out; } }
+    if root.started: Rectangle {
+        // soft light around the selection
+        x: root.sx;
+        y: root.sy;
+        width: root.sw;
+        height: root.sh;
+        border-radius: root.r;
+        background: #000000;
+        drop-shadow-blur: 28px;
+        drop-shadow-color: #ffffff40;
+    }
+    if root.started: Rectangle {
+        x: root.sx;
+        y: root.sy;
+        width: root.sw;
+        height: root.sh;
+        border-radius: root.r;
+        clip: true;
+        Image {
+            x: -root.sx;
+            y: -root.sy;
+            width: root.width;
+            height: root.height;
+            source: root.shot;
+            image-fit: fill;
+        }
+    }
+    // white corner brackets
+    if root.started: Path {
+        x: root.sx - 6px; y: root.sy - 6px; width: 28px; height: 28px; viewbox-width: 28; viewbox-height: 28;
+        commands: "M 3 26 L 3 14 A 11 11 0 0 1 14 3 L 26 3";
+        stroke: #ffffff; stroke-width: 4px;
+    }
+    if root.started: Path {
+        x: root.sx + root.sw - 22px; y: root.sy - 6px; width: 28px; height: 28px; viewbox-width: 28; viewbox-height: 28;
+        commands: "M 2 3 L 14 3 A 11 11 0 0 1 25 14 L 25 26";
+        stroke: #ffffff; stroke-width: 4px;
+    }
+    if root.started: Path {
+        x: root.sx + root.sw - 22px; y: root.sy + root.sh - 22px; width: 28px; height: 28px; viewbox-width: 28; viewbox-height: 28;
+        commands: "M 25 2 L 25 14 A 11 11 0 0 1 14 25 L 2 25";
+        stroke: #ffffff; stroke-width: 4px;
+    }
+    if root.started: Path {
+        x: root.sx - 6px; y: root.sy + root.sh - 22px; width: 28px; height: 28px; viewbox-width: 28; viewbox-height: 28;
+        commands: "M 26 25 L 14 25 A 11 11 0 0 1 3 14 L 3 2";
+        stroke: #ffffff; stroke-width: 4px;
+    }
+
+    // the corners of a finished selection can be dragged: 0 top left, 1 top right, 2 bottom right, 3 bottom left
+    property <bool> resizing: false;
+    pure function corner-at(x: length, y: length) -> int {
+        if (!root.selected) { return -1; }
+        if (abs(x - root.sx) < 18px && abs(y - root.sy) < 18px) { return 0; }
+        if (abs(x - root.sx - root.sw) < 18px && abs(y - root.sy) < 18px) { return 1; }
+        if (abs(x - root.sx - root.sw) < 18px && abs(y - root.sy - root.sh) < 18px) { return 2; }
+        if (abs(x - root.sx) < 18px && abs(y - root.sy - root.sh) < 18px) { return 3; }
+        return -1;
+    }
+    property <int> hover-corner: root.corner-at(ta.mouse-x, ta.mouse-y);
+    out property <int> demo-corner: root.hover-corner;
+
+    ta := TouchArea {
+        mouse-cursor: root.resizing
+            ? (((root.bx > root.ax) == (root.by > root.ay)) ? MouseCursor.nwse-resize : MouseCursor.nesw-resize)
+            : (root.hover-corner == 0 || root.hover-corner == 2) ? MouseCursor.nwse-resize
+            : (root.hover-corner == 1 || root.hover-corner == 3) ? MouseCursor.nesw-resize
+            : MouseCursor.crosshair;
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+                root.cancelled();
+            } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down && root.hover-corner >= 0) {
+                // a corner is grabbed: the opposite one stays where it is
+                let c = root.hover-corner;
+                let left = root.sx;
+                let top = root.sy;
+                let right = root.sx + root.sw;
+                let bottom = root.sy + root.sh;
+                root.ax = (c == 0 || c == 3) ? right : left;
+                root.ay = (c == 0 || c == 1) ? bottom : top;
+                root.bx = (c == 0 || c == 3) ? left : right;
+                root.by = (c == 0 || c == 1) ? top : bottom;
+                root.resizing = true;
+                root.dragging = true;
+                root.selected = false;
+            } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up && root.resizing) {
+                root.resizing = false;
+                root.dragging = false;
+                if (root.sw >= 6px && root.sh >= 6px) {
+                    // the typed question stays
+                    root.selected = true;
+                    qf.focus-it();
+                } else {
+                    root.started = false;
+                }
+            } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                // a press outside the panel starts a new selection
+                root.ax = self.mouse-x;
+                root.ay = self.mouse-y;
+                root.bx = root.ax;
+                root.by = root.ay;
+                root.dragging = true;
+                root.started = false;
+                root.selected = false;
+                fs.focus();
+            } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up && root.dragging) {
+                root.dragging = false;
+                if (root.sw < 6px || root.sh < 6px) {
+                    root.done(0, 0, 1, 1);
+                } else if (root.with-panel) {
+                    root.selected = true;
+                    root.question = "";
+                    qf.focus-it();
+                } else {
+                    root.done(root.sx / root.width, root.sy / root.height, root.sw / root.width, root.sh / root.height);
+                }
+            }
+        }
+        moved => {
+            if (root.dragging) {
+                root.bx = clamp(self.mouse-x, 0px, root.width);
+                root.by = clamp(self.mouse-y, 0px, root.height);
+                if (abs(root.bx - root.ax) > 3px || abs(root.by - root.ay) > 3px) {
+                    root.started = true;
+                }
+            }
+        }
+    }
+
+    fs := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                root.cancelled();
+                return accept;
+            }
+            if (e.text == Key.Return) {
+                if (root.selected) {
+                    root.fire(0);
+                } else {
+                    root.done(0, 0, 1, 1);
+                }
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    // hint at the top; slides down when the picker opens, fades away once the user starts selecting.
+    // With a window behind: a button to ask about that whole window instead.
+    Rectangle {
+        width: hint-row.preferred-width + 12px;
+        height: 40px;
+        x: (parent.width - self.width) / 2;
+        y: root.intro ? 28px : 10px;
+        opacity: root.started ? 0 : (root.intro ? 1 : 0);
+        visible: !root.started;
+        animate y { duration: 260ms; easing: ease-out; }
+        animate opacity { duration: 200ms; }
+        border-radius: 20px;
+        background: #1b1c20e6;
+        border-width: 1px;
+        border-color: #ffffff22;
+        TouchArea { }
+        hint-row := HorizontalLayout {
+            x: 6px;
+            padding-left: 14px;
+            spacing: 12px;
+            alignment: start;
+            hint := Text {
+                text: @tr("Выдели, о чём спросить   ·   клик — весь экран   ·   Esc — отмена");
+                color: #ececf0;
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+            if root.window-title != "": Rectangle {
+                y: 4px;
+                height: 32px;
+                width: wl.preferred-width + 24px;
+                border-radius: 16px;
+                background: wta.pressed ? Theme.accent.darker(0.15) : wta.has-hover ? Theme.accent.brighter(0.06) : Theme.accent;
+                accessible-role: button;
+                accessible-label: wl.text;
+                accessible-action-default => { root.whole-window(); }
+                wl := Text {
+                    text: @tr("Всё окно «{}»", root.window-title);
+                    color: Theme.accent-ink;
+                    font-size: 12px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                wta := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => { root.whole-window(); }
+                }
+            }
+        }
+    }
+
+    // the panel under the selection (above it when there is no room below, inside it as a last resort)
+    property <length> card-w: 380px;
+    property <length> card-h: 92px;
+    property <length> below: root.sy + root.sh + 10px;
+    property <length> above: root.sy - root.card-h - 10px;
+    FocusScope {
+        visible: root.selected;
+        x: clamp(root.sx + (root.sw - root.card-w) / 2, 8px, root.width - root.card-w - 8px);
+        y: root.below + root.card-h < root.height - 8px ? root.below
+            : root.above > 8px ? root.above
+            : root.sy + root.sh - root.card-h - 10px;
+        width: root.card-w;
+        height: root.card-h;
+        // Esc and Enter reach the panel before the field
+        capture-key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                root.cancelled();
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            drop-shadow-blur: 18px;
+            drop-shadow-color: #00000080;
+            drop-shadow-offset-y: 4px;
+            border-radius: 14px;
+            background: Theme.window;
+            border-width: 1px;
+            border-color: Theme.line-strong;
+            // the clicks on the panel must not start a new selection
+            TouchArea { }
+            VerticalLayout {
+                padding: 10px;
+                spacing: 10px;
+                qf := Field {
+                    height: 34px;
+                    font-size: 13px;
+                    text <=> root.question;
+                    placeholder: @tr("Спроси про это");
+                    accepted => { root.fire(0); }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Button { height: 30px; primary: true; text: @tr("Спросить"); clicked => { root.fire(0); } }
+                    SnipChip {
+                        icon: @image-url("icons/l-globe.svg");
+                        text: @tr("Перевести");
+                        clicked => { root.fire(1); }
+                    }
+                    SnipChip {
+                        icon: @image-url("icons/l-copy.svg");
+                        text: @tr("Копировать текст");
+                        clicked => { root.fire(2); }
+                    }
+                }
+            }
+        }
+    }
+}

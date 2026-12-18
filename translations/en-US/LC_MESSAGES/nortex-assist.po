@@ -52,21 +52,6 @@ msgstr "Settings"
 msgid "Спрятать окно (Esc). Программа остаётся в трее.\nДвойной щелчок по полосе — закрепить окно"
 msgstr "Hide the window (Esc). The program stays in the tray.\nDouble-click the bar to pin the window"
 
-msgid "Что нового"
-msgstr "What's new"
-
-msgid "Обновить"
-msgstr "Update"
-
-msgid "Скачать и поставить новую версию.\nПрограмма перезапустится сама,\nнастройки и история сохранятся"
-msgstr "Download and install the new version.\nThe program restarts by itself,\nsettings and history are kept"
-
-msgid "Напомнить при следующем запуске"
-msgstr "Remind me at the next launch"
-
-msgid "Спроси что угодно"
-msgstr "Ask anything"
-
 msgid "Добавь ключ, чтобы начать"
 msgstr "Add a key to start"
 
@@ -76,17 +61,8 @@ msgstr "The key is free, Google (Gemini) or Groq give it out. It takes a minute.
 msgid "Открыть настройки"
 msgstr "Open the settings"
 
-msgid "Показать ответ целиком"
-msgstr "Show the whole answer"
-
-msgid "Другой вариант"
-msgstr "Another answer"
-
 msgid "Скопировано"
 msgstr "Copied"
-
-msgid "Выделить"
-msgstr "Select"
 
 msgid "Повторить"
 msgstr "Try again"
@@ -100,29 +76,11 @@ msgstr "Clear"
 msgid "Удаляет со второго нажатия"
 msgstr "Deletes on the second click"
 
-msgid "Пока пусто: здесь появятся вопросы и ответы."
-msgstr "Nothing here yet: your questions and answers will appear here."
-
-msgid "Открыть ответ; его можно уточнить"
-msgstr "Open the answer; you can follow it up"
-
 msgid "Назад"
 msgstr "Back"
 
-msgid "Расширенные"
-msgstr "Advanced"
-
-msgid "Новое: одна клавиша на всё"
-msgstr "New: one key for everything"
-
-msgid "Alt+W сам поймёт, что спросить: выделенный текст или то, что на экране. Ответ приходит сразу."
-msgstr "Alt+W figures out what to ask about: the selected text or what is on the screen. The answer comes at once."
-
 msgid "Попробовать"
 msgstr "Try it"
-
-msgid "Не сейчас"
-msgstr "Not now"
 
 msgid "Теперь клавиши работают так"
 msgstr "This is how the keys work now"
@@ -133,53 +91,8 @@ msgstr "Got it"
 msgid "Нейросеть"
 msgstr "AI service"
 
-msgid "Google · умная, видит картинки"
-msgstr "Google · smart, sees pictures"
-
-msgid "Очень быстрая"
-msgstr "Very fast"
-
 msgid "Ключ"
 msgstr "Key"
-
-msgid "Получить ключ бесплатно ↗"
-msgstr "Get a free key ↗"
-
-msgid "Откроется сайт, где ключ выдают бесплатно"
-msgstr "Opens the site that gives out keys for free"
-
-msgid "Клавиши"
-msgstr "Keys"
-
-msgid "Как отвечать"
-msgstr "How to answer"
-
-msgid "Коротко"
-msgstr "Short"
-
-msgid "Только ответ, без объяснений"
-msgstr "Just the answer, no explanations"
-
-msgid "С объяснением"
-msgstr "With a reason"
-
-msgid "x = 5, потому что…"
-msgstr "x = 5, because…"
-
-msgid "Ответ и пара предложений, почему так"
-msgstr "The answer and a couple of sentences on why"
-
-msgid "Подробно"
-msgstr "Detailed"
-
-msgid "1. Найдём D…\n2. Решим…"
-msgstr "1. Find D…\n2. Solve…"
-
-msgid "Решение по шагам. Нейросеть думает дольше"
-msgstr "A step-by-step solution. The AI thinks longer"
-
-msgid "Сейчас свой промпт — он в «Расширенных»"
-msgstr "Your own prompt is in use (see Advanced)"
 
 msgid "Вид"
 msgstr "Look"
@@ -211,20 +124,11 @@ msgstr "Text size"
 msgid "Поверх окон"
 msgstr "On top of windows"
 
-msgid "для игр и видео"
-msgstr "for games and videos"
-
-msgid "Короткий ответ в маленьком окне поверх всего.\nОно не забирает фокус и пропускает клики"
-msgstr "A short answer in a small window on top of everything.\nIt takes no focus and lets clicks through"
-
 msgid "Текст поверх окон"
 msgstr "On-top text"
 
 msgid "Режим"
 msgstr "Mode"
-
-msgid "Одна на всё: Alt+W сам решает — текст или экран.\nОтдельные: своя клавиша на каждое действие"
-msgstr "One for all: Alt+W decides, text or screen.\nSeparate: a key for each action"
 
 msgid "Одна на всё"
 msgstr "One for all"
@@ -232,23 +136,11 @@ msgstr "One for all"
 msgid "Отдельные"
 msgstr "Separate"
 
-msgid "Ещё клавиши"
-msgstr "More keys"
-
-msgid "пометка, повтор"
-msgstr "note, repeat"
-
 msgid "Клавиши по умолчанию"
 msgstr "Default keys"
 
-msgid "Ответы"
-msgstr "Answers"
-
 msgid "Модель"
 msgstr "Model"
-
-msgid "Например: gemini-3.8-flash"
-msgstr "For example: gemini-3.8-flash"
 
 msgid "Свой промпт"
 msgstr "Own prompt"
@@ -262,38 +154,8 @@ msgstr "Save"
 msgid "Сбросить"
 msgstr "Reset"
 
-msgid "Вернуть встроенный промпт «Коротко»"
-msgstr "Restore the built-in Short prompt"
-
-msgid "Кнопки под ответом"
-msgstr "Buttons under the answer"
-
-msgid "Объясни, Короче…"
-msgstr "Explain, Shorter…"
-
-msgid "Подпись"
-msgstr "Caption"
-
-msgid "Что попросить"
-msgstr "What to ask"
-
-msgid "Убрать кнопку"
-msgstr "Remove the button"
-
 msgid "Добавить"
 msgstr "Add"
-
-msgid "По умолчанию"
-msgstr "Defaults"
-
-msgid "Скриншоты"
-msgstr "Screenshots"
-
-msgid "Способ"
-msgstr "Method"
-
-msgid "Выделить область: экран замирает, обведи нужное мышью.\nВесь экран: сразу монитор под курсором.\nНожницы: встроенный инструмент Windows"
-msgstr "Select an area: the screen freezes, drag around what you need.\nWhole screen: the monitor under the cursor at once.\nSnipping Tool: the one built into Windows"
 
 msgid "Выделить область"
 msgstr "Select an area"
@@ -319,29 +181,17 @@ msgstr "Start with Windows"
 msgid "Значок в трее"
 msgstr "Tray icon"
 
-msgid "выход — в «О программе»"
-msgstr "quit under About"
-
 msgid "Обновления"
 msgstr "Updates"
 
 msgid "Проверить"
 msgstr "Check"
 
-msgid "О программе"
-msgstr "About"
-
 msgid "Закрыть программу"
 msgstr "Close the program"
 
-msgid "Полностью выйти. Горячие клавиши перестанут работать"
-msgstr "Quit completely. The hotkeys stop working"
-
 msgid "Удалить программу"
 msgstr "Uninstall"
-
-msgid "Попросит подтвердить, кнопка включится через 5 секунд"
-msgstr "Asks to confirm; the button wakes up after 5 seconds"
 
 msgid "Убрать эту картинку"
 msgstr "Remove this picture"
@@ -388,9 +238,6 @@ msgstr "Delete ("
 msgid "Удалить"
 msgstr "Delete"
 
-msgid "Отпусти — отправлю"
-msgstr "Let go to send"
-
 msgid "Nortex Assist — снимок области"
 msgstr "Nortex Assist — area capture"
 
@@ -400,49 +247,16 @@ msgstr "Select what to ask about   ·   click — whole screen   ·   Esc — ca
 msgid "Сменить сочетание клавиш"
 msgstr "Change the key combination"
 
-msgid "Умная, видит фото"
-msgstr "Smart, sees pictures"
-
-msgid "Google Gemini: умная, хорошо понимает картинки"
-msgstr "Google Gemini: smart, good with pictures"
-
-msgid "Groq (модель Qwen): отвечает очень быстро"
-msgstr "Groq (Qwen model): answers very fast"
-
-msgid "x = 5 и почему"
-msgstr "x = 5 and why"
-
-msgid "Шаги 1, 2, 3…"
-msgstr "Steps 1, 2, 3…"
-
-msgid "повтор запроса"
-msgstr "repeat the request"
-
 
 
 msgid "Своя"
 msgstr "Own"
-
-msgid "Любой ключ"
-msgstr "Any key"
-
-msgid "Ключ любой нейросети: OpenAI, Claude, OpenRouter, DeepSeek…\nПрограмма сама узнает сервис по ключу"
-msgstr "A key of any AI: OpenAI, Claude, OpenRouter, DeepSeek…\nThe app recognizes the service by the key"
-
-msgid "Адрес"
-msgstr "Address"
 
 msgid "Имя модели"
 msgstr "Model name"
 
 msgid "Запасная нейросеть"
 msgstr "Spare AI"
-
-msgid "Если выбранная нейросеть упёрлась в лимит, перегружена или выдала ошибку,\nтот же вопрос сразу уйдёт в следующую, к которой есть ключ.\nПорядок: Groq → Gemini → своя"
-msgstr "If the chosen AI hit its limit, is overloaded or gave an error,\nthe same question goes straight to the next one that has a key.\nOrder: Groq → Gemini → own"
-
-msgid "Спроси про это или просто нажми Enter"
-msgstr "Ask about it or just press Enter"
 
 msgid "Спросить"
 msgstr "Ask"
@@ -456,9 +270,6 @@ msgstr "Copy text"
 msgid "Всё окно «{}»"
 msgstr "Whole window “{}”"
 
-msgid "Вернуть встроенный промпт"
-msgstr "Back to the built-in prompt"
-
 msgid "Повседневный"
 msgstr "Everyday"
 
@@ -468,65 +279,491 @@ msgstr "For tests"
 msgid "Свой"
 msgstr "Own"
 
-msgid "обычные подробные ответы"
-msgstr "normal detailed answers"
-
-msgid "поверх окон, 40 %, коротко"
-msgstr "on top, 40 %, short"
-
-msgid "нажми — запомню текущий вид"
-msgstr "click to save the current look"
-
-msgid "Свой вид"
-msgstr "Custom look"
-
-msgid "Режим: переключить в один клик"
-msgstr "Mode: switch in one click"
-
-msgid "Запомнить текущий вид как «Свой»"
-msgstr "Save the current look as Own"
-
-msgid "Запомнить текущий вид"
-msgstr "Save the current look"
-
-msgid "Обычное окно и подробные ответы"
-msgstr "Normal window and detailed answers"
-
-msgid "Ответ в маленьком окне поверх всего,\nпрозрачность 40 %, ответы короткие"
-msgstr "The answer in a small window on top of everything,\nopacity 40 %, short answers"
-
-msgid "Твой сохранённый вид"
-msgstr "Your saved look"
-
-msgid "Настрой вид и нажми «Запомнить как «Свой»»"
-msgstr "Set up the look and click Save as Own"
-
-msgid "Ответ — в маленьком окне поверх всего, коротко"
-msgstr "The answer in a small window on top, short"
-
-msgid "Обычное окно, подробные ответы"
-msgstr "Normal window, detailed answers"
-
-msgid "Вид изменён вручную"
-msgstr "Look changed by hand"
-
-msgid "Запомнить как «Свой»"
-msgstr "Save as Own"
-
-msgid "Сохранить текущие тему, размер текста,\nпрозрачность и «Поверх окон» как режим «Свой»"
-msgstr "Save the current theme, text size,\nopacity and On top as the Own mode"
-
 msgid "Нажми, потом нажми новое сочетание.\nEsc — отмена"
 msgstr "Click, then press the new shortcut.\nEsc to cancel"
 
 msgid "Новый чат (Ctrl+N).\nЭтот диалог останется в истории"
 msgstr "New chat (Ctrl+N).\nThis dialog stays in the history"
 
-msgid "Claude по подписке, через установленный Claude Code.\nКлюч не нужен"
-msgstr "Claude with your plan, through the installed Claude Code.\nNo key needed"
+msgid "Источники · {}"
+msgstr "Sources · {}"
 
-msgid "ChatGPT по подписке, через приложение Codex.\nКлюч не нужен"
-msgstr "ChatGPT with your plan, through the Codex app.\nNo key needed"
+msgid "Искала в интернете"
+msgstr "Searched the web"
 
-msgid "Gemini 4 по аккаунту Google, через Antigravity CLI.\nКлюч не нужен, лимит на неделю"
-msgstr "Gemini 4 with your Google account, through Antigravity CLI.\nNo key needed, weekly limit"
+msgid "Скрыть источники"
+msgstr "Hide sources"
+
+msgid "Страницы, откуда взят ответ"
+msgstr "Pages the answer came from"
+
+msgid "Проверка в интернете включена.\nНажми, чтобы выключить"
+msgstr "Web check is on.\nClick to turn it off"
+
+msgid "Проверить в интернете: нейросеть сначала\nпоищет, потом ответит. Без этого ищет сама,\nкогда не знает точно"
+msgstr "Check on the web: the AI searches first,\nthen answers. Without it, it searches\nby itself when it isn't sure"
+
+msgid "Что можно сказать"
+msgstr "What you can say"
+
+msgid "«открой ютуб и прокрути вниз», «включи музыку», «громкость 30»"
+msgstr "“open YouTube and scroll down”, “play music”, “volume 30”"
+
+msgid "«где тут настройки?» — обведу кнопку, «нажми туда» — нажму"
+msgstr "“where are the settings here?” — I circle the button, “click there” — I click"
+
+msgid "«реши весь тест» или F9 — отмечу ответы и нажму «Далее»"
+msgstr "“solve the whole test” or F9 — I tick the answers and press “Next”"
+
+msgid "«нарисуй стрелку на кнопку», «убери рисунок» или ✕ у рисунка"
+msgstr "“draw an arrow to the button”, “remove the drawing” or ✕ by it"
+
+msgid "«запомни, что я учусь в 10 классе», «что ты обо мне знаешь»"
+msgstr "“remember that I'm in 10th grade”, “what do you know about me”"
+
+msgid "«сделай текст крупнее», «фон синим», «верни всё по умолчанию»"
+msgstr "“make the text bigger”, “blue background”, “reset everything”"
+
+msgid "«сделай таблицу расходов на рабочем столе» — сделает Claude"
+msgstr "“make an expenses table on the desktop” — Claude does it"
+
+msgid "сдвинь мышь или F9 — пауза, «продолжай» — дальше, «стоп» или Esc — хватит"
+msgstr "move the mouse or F9 — pause, “go on” — continue, “stop” or Esc — enough"
+
+msgid "«не то» — спрошу, что нужно было, и запомню на будущее"
+msgstr "“not that” — I ask what you meant and remember it"
+
+msgid "Распознавание на компьютере"
+msgstr "Speech recognition on this PC"
+
+msgid "Скачать"
+msgstr "Download"
+
+msgid "в звонке: «выключи микрофон», «выключи камеру», «положи трубку» (Discord, Zoom, Teams, Meet)"
+msgstr "in a call: “mute the mic”, “turn off the camera”, “hang up” (Discord, Zoom, Teams, Meet)"
+
+msgid "презентация: «начни показ», «следующий слайд»; документ: «по центру», «сделай заголовком»"
+msgstr "slides: “start the show”, “next slide”; documents: “center it”, “make it a heading”"
+
+msgid "по имени: «Минти, время 30» — после команды 30 с слушаю без имени"
+msgstr "by name: “Minty, time 30” — after a command I listen 30 s without the name"
+
+msgid "Зажать и говорить"
+msgstr "Hold and talk"
+
+msgid "самый точный"
+msgstr "most accurate"
+
+msgid "Нажать — слушать"
+msgstr "Tap to listen"
+
+msgid "самый удобный"
+msgstr "most handy"
+
+msgid "По имени"
+msgstr "By name"
+
+msgid "нужно записать имя"
+msgstr "record the name first"
+
+msgid "Перезаписать"
+msgstr "Re-record"
+
+msgid "Записать"
+msgstr "Record"
+
+msgid "Без имени после команды"
+msgstr "No name after a command"
+
+msgid "Кто помогает"
+msgstr "Who helps"
+
+msgid "Решить тест"
+msgstr "Solve a test"
+
+msgid "Что я о тебе помню"
+msgstr "What I remember about you"
+
+msgid "Пока ничего. Скажи «запомни, что …» или впиши ниже"
+msgstr "Nothing yet. Say “remember that …” or type it below"
+
+msgid "Забыть"
+msgstr "Forget"
+
+msgid "Добавить: например, «я учусь в 10 классе»"
+msgstr "Add: for example, “I am in 10th grade”"
+
+msgid "Точно забыть всё?"
+msgstr "Forget everything?"
+
+msgid "Очистить всё"
+msgstr "Clear all"
+
+msgid "Кто отвечает и как выглядит ответ"
+msgstr "Who answers and how the answer looks"
+
+msgid "Обычный"
+msgstr "Everyday"
+
+msgid "думает…"
+msgstr "thinking…"
+
+msgid "пишет…"
+msgstr "writing…"
+
+msgid "Первый раз? Спроси что угодно"
+msgstr "First time? Ask anything"
+
+msgid "или нажми"
+msgstr "or press"
+
+msgid "на любом тексте"
+msgstr "on any text"
+
+msgid "Продолжить"
+msgstr "Continue"
+
+msgid "Свернуть"
+msgstr "Less"
+
+msgid "Подробнее…"
+msgstr "More…"
+
+msgid "Хороший ответ: отмечу в истории"
+msgstr "Good answer: I'll mark it in the history"
+
+msgid "Не то: дам другой вариант"
+msgstr "Not it: I'll give another answer"
+
+msgid "Плохой ответ: отмечу в истории"
+msgstr "Bad answer: I'll mark it in the history"
+
+msgid "Своё…"
+msgstr "My own…"
+
+msgid "Найти"
+msgstr "Search"
+
+msgid "Ничего не нашлось"
+msgstr "Nothing found"
+
+msgid "Пока пусто"
+msgstr "Empty so far"
+
+msgid "Здесь будут вопросы и ответы"
+msgstr "Questions and answers will be here"
+
+msgid "Продолжить разговор"
+msgstr "Continue the chat"
+
+msgid "Кто отвечает и с каким ключом."
+msgstr "Who answers, and with which key."
+
+msgid "Голос и помощник"
+msgstr "Voice and helper"
+
+msgid "Как со мной говорить и что я умею."
+msgstr "How to talk to me and what I can do."
+
+msgid "Клавиши и снимки"
+msgstr "Keys and screenshots"
+
+msgid "Какими клавишами меня звать."
+msgstr "Which keys call me."
+
+msgid "Тема, буквы, цвет и ответ поверх окон."
+msgstr "Theme, letters, colour and the answer over windows."
+
+msgid "История, запуск, обновления, язык."
+msgstr "History, startup, updates, language."
+
+msgid "Наведи на любую настройку — расскажу, что делать. Или спроси меня сверху."
+msgstr "Point at any setting and I'll tell you what it does. Or ask me above."
+
+msgid "Спроси меня: «как сделать окно прозрачнее», «где ключ»…"
+msgstr "Ask me: “make the window transparent”, “where is the key”…"
+
+msgid "кто отвечает"
+msgstr "who answers"
+
+msgid "Выбери, кто отвечает. Groq — быстрее всех, Gemini — лучше видит картинки. Claude и ChatGPT — если есть подписка."
+msgstr "Choose who answers. Groq is the fastest, Gemini sees pictures better. Claude and ChatGPT if you have a subscription."
+
+msgid "видит фото"
+msgstr "sees photos"
+
+msgid "Google Gemini: умная, хорошо понимает картинки. Ключ бесплатный."
+msgstr "Google Gemini: smart, understands pictures well. The key is free."
+
+msgid "быстрая"
+msgstr "fast"
+
+msgid "Groq (модель Qwen): отвечает очень быстро. Ключ бесплатный."
+msgstr "Groq (the Qwen model): answers very fast. The key is free."
+
+msgid "любой ключ"
+msgstr "any key"
+
+msgid "Ключ любой нейросети: OpenAI, Claude, OpenRouter, DeepSeek… Сервис узнаю сам по ключу."
+msgstr "A key of any AI: OpenAI, Claude, OpenRouter, DeepSeek… I recognise the service by the key."
+
+msgid "Claude по подписке, через установленный Claude Code. Ключ не нужен."
+msgstr "Claude by subscription, through the installed Claude Code. No key needed."
+
+msgid "ChatGPT по подписке, через приложение Codex. Ключ не нужен."
+msgstr "ChatGPT by subscription, through the Codex app. No key needed."
+
+msgid "Gemini 4 по аккаунту Google, через Antigravity CLI. Ключ не нужен, лимит на неделю."
+msgstr "Gemini 4 with a Google account, through the Antigravity CLI. No key needed, weekly limit."
+
+msgid "бесплатно на сайте"
+msgstr "free on the site"
+
+msgid "хранится только на этом компьютере"
+msgstr "kept only on this computer"
+
+msgid "Вставь ключ сюда. Нет ключа? Жми «Получить ключ» — это бесплатно. Он хранится зашифрованным только на этом компьютере."
+msgstr "Paste the key here. No key? Press “Get a key”, it is free. It is kept encrypted, only on this computer."
+
+msgid "Получить ключ ↗"
+msgstr "Get a key ↗"
+
+msgid "Адрес и модель"
+msgstr "Address and model"
+
+msgid "Адрес сервиса обычно подставляю сам по ключу."
+msgstr "I usually fill in the address myself from the key."
+
+msgid "Обычно не трогай. Умнее модель — дольше ждать ответ."
+msgstr "Usually leave it. A smarter model takes longer to answer."
+
+msgid "У Groq одна модель, которая видит картинки."
+msgstr "Groq has one model that sees pictures."
+
+msgid "Оставь включённым: если нейросеть занята или кончился лимит, я сразу спрошу другую."
+msgstr "Leave it on: if the AI is busy or the limit is over, I ask another one at once."
+
+msgid "Напиши, как мне отвечать. Например: «коротко и по-русски». «Сбросить» — отвечаю как обычно."
+msgstr "Write how I should answer. For example: “short and simple”. “Reset” brings back the usual way."
+
+msgid "Держи клавишу, говори, отпусти. Самый надёжный способ."
+msgstr "Hold the key, speak, let go. The most reliable way."
+
+msgid "Нажми один раз — и просто говори. Ещё раз — перестану слушать. Когда играет звук, начинай с имени."
+msgstr "Press once and just speak. Press again and I stop listening. While sound is playing, start with my name."
+
+msgid "Включи, и я буду ждать, пока ты скажешь моё имя. Сначала запиши его голосом."
+msgstr "Turn it on and I will wait for my name. Record it with your voice first."
+
+msgid "секунд"
+msgstr "seconds"
+
+msgid "Сколько секунд после команды я слышу тебя без имени. Голосом: «Минти, время 30»."
+msgstr "How many seconds after a command I hear you without the name."
+
+msgid " с"
+msgstr " s"
+
+msgid "маскот"
+msgstr "mascot"
+
+msgid "Выбери, кто тебе помогает: слушает у курсора, отвечает внизу и показывает на экране."
+msgstr "Choose who helps you: it sits in the chat and listens by the pointer."
+
+msgid "клавиша в браузере"
+msgstr "a key in the browser"
+
+msgid "Нажми эту клавишу на странице с тестом — я решу его до конца. Ещё раз — пауза."
+msgstr "Press this key on a page with a quiz and I solve it to the end. Press again to pause."
+
+msgid "Скачай — и я буду понимать речь без интернета и быстрее. 240 МБ на диске; память занимаю, только пока говоришь."
+msgstr "Download it and I will understand speech offline and faster. 240 MB on the disk; memory is used only while you speak."
+
+msgid "Тут всё, что я о тебе помню. Неправильное — удали крестиком или поправь."
+msgstr "Everything I remember about you. Delete what is wrong with the cross, or correct it."
+
+msgid "примеры"
+msgstr "examples"
+
+msgid "Не знаешь, что сказать? Вот примеры."
+msgstr "Not sure what to say? Here are examples."
+
+msgid "Режим клавиш"
+msgstr "Key mode"
+
+msgid "«Одна на всё»: жми Alt+W, а я сам пойму — текст или экран. «Отдельные»: своя клавиша на каждое действие."
+msgstr "“One for all”: press Alt+W and I work out whether it is text or the screen. “Separate”: a key for each action."
+
+msgid "Горячие клавиши"
+msgstr "Hotkeys"
+
+msgid "нажми, чтобы сменить"
+msgstr "click to change"
+
+msgid "Нажми на сочетание, потом нажми новое. Esc — отмена."
+msgstr "Click a combination, then press the new one. Esc cancels."
+
+msgid "Снимок экрана"
+msgstr "Screenshot"
+
+msgid "как выбирать"
+msgstr "how to choose"
+
+msgid "«Выделить область» — экран замирает, обведи нужное, самое удобное. «Весь экран» — сразу монитор под курсором. «Ножницы» — инструмент Windows."
+msgstr "“Select an area”: the screen freezes, circle what you need; the handiest way. “Whole screen”: the monitor under the pointer at once. “Snipping”: the Windows tool."
+
+msgid "ответ поверх окон, коротко"
+msgstr "answer over windows, short"
+
+msgid "обычное окно, подробные ответы"
+msgstr "normal window, full answers"
+
+msgid "вид изменён вручную"
+msgstr "look changed by hand"
+
+msgid "Быстрый набор: «Для тестов» — только ответ поверх окон, почти незаметно. «Свой» — вид, который ты сохранишь."
+msgstr "Quick sets: “For tests” is only the answer over the windows, barely noticeable. “Own” is the look you save."
+
+msgid "Запомнить этот вид как «Свой»"
+msgstr "Save this look as “Own”"
+
+msgid "Светлая, тёмная или как в Windows."
+msgstr "Light, dark or as in Windows."
+
+msgid "Мелко? Сделай буквы крупнее."
+msgstr "Too small? Make the letters bigger."
+
+msgid "Цвет кнопок и твоих сообщений. Выбери любимый."
+msgstr "The colour of the buttons and your messages. Pick your favourite."
+
+msgid "обычного окна"
+msgstr "of the normal window"
+
+msgid "Меньше — окно просвечивает, видно, что под ним."
+msgstr "Less: the window lets through what is under it."
+
+msgid "только ответ, незаметно"
+msgstr "only the answer, unnoticeable"
+
+msgid "Только сам ответ поверх всего: без фона и без меня. Мышь проходит насквозь."
+msgstr "Only the answer on top of everything: no background and no me. The mouse goes through it."
+
+msgid "Заметность ответа"
+msgstr "Visibility of the answer"
+
+msgid "поверх окон"
+msgstr "over windows"
+
+msgid "Меньше — ответ почти сливается со страницей."
+msgstr "Less: the answer almost blends into the page."
+
+msgid "Размер букв. Само окно подстраивается под ответ."
+msgstr "The size of the letters. The window fits the answer by itself."
+
+msgid "Посмотри, что появилось в новой версии. «Попробовать» откроет нужное место."
+msgstr "See what the new version brings. “Try it” opens the right place."
+
+msgid "Включено — вопросы и ответы сохраняются, зашифрованными, только на этом компьютере."
+msgstr "On: questions and answers are saved, encrypted, only on this computer."
+
+msgid "Включено — я сам запускаюсь вместе с Windows."
+msgstr "On: I start together with Windows."
+
+msgid "выход — кнопкой ниже"
+msgstr "quit with the button below"
+
+msgid "Значок возле часов: открыть меня, настройки, выход."
+msgstr "The icon by the clock: open me, the settings, quit."
+
+msgid "Обновления приходят сами. Проверить можно и вручную."
+msgstr "Updates come by themselves. You can also check by hand."
+
+msgid "Язык"
+msgstr "Language"
+
+msgid "Язык программы."
+msgstr "The language of the program."
+
+msgid "Закрою программу совсем. Клавиши перестанут работать."
+msgstr "Closes the program completely. The keys stop working."
+
+msgid "Закрыть"
+msgstr "Close"
+
+msgid "Удалю программу. Кнопка включится через 5 секунд — на всякий случай."
+msgstr "Removes the program. The button turns on after 5 seconds, just in case."
+
+msgid "Привет! Кто будет отвечать?"
+msgstr "Hi! Who will answer?"
+
+msgid "А кто будет помогать?"
+msgstr "And who will help?"
+
+msgid "Потом можно сменить в любой момент"
+msgstr "You can change it any time"
+
+msgid "Появляется, когда слушает, отвечает или показывает"
+msgstr "It shows up when it listens, answers or points"
+
+msgid "быстрая, бесплатно"
+msgstr "fast, free"
+
+msgid "видит фото, бесплатно"
+msgstr "sees photos, free"
+
+msgid "по подписке"
+msgstr "by subscription"
+
+msgid "Ключ — это бесплатный пароль для нейросети. Нажми «Получить ключ», скопируй и вставь."
+msgstr "The key is a free password for the AI. Press “Get a key”, copy it and paste it here."
+
+msgid "Готово"
+msgstr "Done"
+
+msgid "Дальше"
+msgstr "Next"
+
+msgid "Пропустить"
+msgstr "Skip"
+
+msgid "Остановить"
+msgstr "Stop"
+
+msgid "Отправить"
+msgstr "Send"
+
+msgid "Сказать голосом"
+msgstr "Say it"
+
+msgid "Спроси про это"
+msgstr "Ask about this"
+
+msgid "Голосовой помощник"
+msgstr "Voice helper"
+
+msgid "включён"
+msgstr "on"
+
+msgid "выключен"
+msgstr "off"
+
+msgid "Говоришь — я делаю: открываю программы и сайты, включаю музыку, нажимаю кнопки. Выключен — не слушаю и ничего не нагружаю."
+msgstr "You speak and I do it: open programs and sites, play music, press buttons. Off: I don't listen and use no resources."
+
+msgid "Включи, держи правый Shift и скажи: «открой ютуб», «сделай тише», «найди погоду», «что на экране?». Нужен микрофон. Пока выключен — всё работает как раньше, просто без голосовых команд."
+msgstr "Switch it on, hold the right Shift and say what to do: open a site, turn the sound down, find the weather, tell what is on the screen. It needs a microphone and understands Russian best. While it is off, everything works as before, only without voice commands."
+
+msgid "Спрашивать перед задачей"
+msgstr "Ask before a task"
+
+msgid "Claude меняет файлы"
+msgstr "Claude changes files"
+
+msgid "«Сделай мне программу» — такое делает Claude Code сам, в фоне. Включено — сначала спрошу «да или нет»."
+msgstr "“Make me a program” is done by Claude Code on its own, in the background. On: I ask “yes or no” first."
+
+msgid "Голосовые команды"
+msgstr "Voice commands"
+
+msgid "держи правый Shift и говори · можно включить позже"
+msgstr "hold the right Shift and speak · can be switched on later"

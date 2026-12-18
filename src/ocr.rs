@@ -37,6 +37,62 @@ fn run(w: u32, h: u32, rgba: &[u8]) -> windows::core::Result<String> {
     }
 }
 
+/// A recognised line and where it is, in the pixels of the picture given.
+#[derive(Clone, Debug)]
+pub struct Line {
+    pub text: String,
+    /// left, top, right, bottom of the whole line
+    pub rect: (i32, i32, i32, i32),
+    /// the first word: a radio button's circle is just left of it
+    pub first: (i32, i32, i32, i32),
+}
+
+/// The lines of text with their places, read by the best recogniser for them.
+pub fn lines(w: u32, h: u32, rgba: &[u8]) -> Vec<Line> {
+    (|| -> windows::core::Result<Vec<Line>> {
+        let max = OcrEngine::MaxImageDimension()?;
+        let (nw, ..) = fit(w, h, rgba, max);
+        let k = nw as f32 / w as f32;
+        let bitmap = to_bitmap(w, h, rgba)?;
+        let mut best: Option<(i32, Vec<Line>)> = None;
+        let mut engines = Vec::new();
+        for lang in &OcrEngine::AvailableRecognizerLanguages()? {
+            if let Ok(e) = OcrEngine::TryCreateFromLanguage(&lang) {
+                engines.push(e);
+            }
+        }
+        if engines.is_empty() {
+            engines.push(OcrEngine::TryCreateFromUserProfileLanguages()?);
+        }
+        for engine in engines {
+            let result = engine.RecognizeAsync(&bitmap)?.get()?;
+            let mut out = Vec::new();
+            for line in result.Lines()? {
+                let mut rect: Option<(i32, i32, i32, i32)> = None;
+                let mut first = None;
+                for word in line.Words()? {
+                    let r = word.BoundingRect()?;
+                    let wr = ((r.X / k) as i32, (r.Y / k) as i32, ((r.X + r.Width) / k) as i32, ((r.Y + r.Height) / k) as i32);
+                    first.get_or_insert(wr);
+                    rect = Some(rect.map_or(wr, |a| (a.0.min(wr.0), a.1.min(wr.1), a.2.max(wr.2), a.3.max(wr.3))));
+                }
+                if let (Some(rect), Some(first)) = (rect, first) {
+                    out.push(Line { text: fix_line(&line.Text()?.to_string_lossy()), rect, first });
+                }
+            }
+            let sc = score(&out.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n"));
+            if best.as_ref().map_or(true, |(b, _)| sc > *b) {
+                best = Some((sc, out));
+            }
+        }
+        Ok(best.map(|b| b.1).unwrap_or_default())
+    })()
+    .unwrap_or_else(|e| {
+        crate::logging::log_err(&format!("ocr lines: {e}"));
+        Vec::new()
+    })
+}
+
 fn read(engine: &OcrEngine, bitmap: &SoftwareBitmap) -> windows::core::Result<String> {
     let result = engine.RecognizeAsync(bitmap)?.get()?;
     let mut out = Vec::new();

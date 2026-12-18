@@ -15,6 +15,13 @@ pub struct Entry {
     pub t: i64,
     pub q: String,
     pub a: String,
+    /// 1 liked, -1 not
+    #[serde(default, skip_serializing_if = "unrated")]
+    pub r: i8,
+}
+
+fn unrated(r: &i8) -> bool {
+    *r == 0
 }
 
 pub struct History {
@@ -89,8 +96,25 @@ impl History {
         self.items.as_mut().unwrap()
     }
 
-    pub fn list(&mut self) -> Vec<Entry> {
-        self.load().clone()
+    /// Everything saved, the newest first.
+    pub fn all(&mut self) -> &[Entry] {
+        self.load()
+    }
+
+    pub fn get(&mut self, id: i64) -> Option<Entry> {
+        self.load().iter().find(|e| e.id == id).cloned()
+    }
+
+    pub fn remove(&mut self, id: i64) {
+        self.load().retain(|e| e.id != id);
+        self.save();
+    }
+
+    pub fn rate(&mut self, id: i64, r: i8) {
+        if let Some(e) = self.load().iter_mut().find(|e| e.id == id) {
+            e.r = r;
+            self.save();
+        }
     }
 
     /// Saves a question (as it should be listed, see `describe`) with its answer; returns the entry's id.
@@ -103,7 +127,7 @@ impl History {
         // two saves within the same millisecond still get different ids
         let id = list.first().map_or(now, |e| now.max(e.id + 1));
         let q: String = title.chars().take(300).collect();
-        list.insert(0, Entry { id, t: now, q, a: answer.to_string() });
+        list.insert(0, Entry { id, t: now, q, a: answer.to_string(), r: 0 });
         list.truncate(MAX);
         self.save();
         Some(id)
@@ -117,6 +141,7 @@ impl History {
         e.q = title.chars().take(300).collect();
         e.a = answer.to_string();
         e.t = now;
+        e.r = 0;
         self.save();
         true
     }

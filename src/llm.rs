@@ -89,8 +89,126 @@ const RUSSIAN_NOTE: &str = "
 
 Language rule (overrides any earlier language instruction): write the answer in the language of the user's question. If the user asks for a particular language, use that one. If the language of the question cannot be determined (numbers, formulas, code, a lone symbol or name), answer in Russian. The language of these instructions does not matter: never answer in English just because they are in English.";
 
+// ---- the web (1.5.3) ----
+// Services with a search of their own (Gemini, Claude, ChatGPT, Gemini 4) look things up when
+// they cannot answer for sure; Groq's Qwen asks for it with "<<<SEARCH>>>", and the question goes
+// to Groq's own searching model. The pages used end up on the line "<<<SOURCES>>>" of the answer.
+
+/// The sources line, as the model is asked to write it.
+const SOURCES_RULE: &str = "If you used the web, add one line before the <<<NEXT>>> line (or at the very end when there is none): <<<SOURCES>>> followed by the pages you actually used, as Markdown links [site or page title](url) separated by \" | \". Never put links or a list of sources anywhere else in the answer, and do not mention the search itself.";
+
+fn today() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// When to search (by itself) or that it must (the "check on the web" button).
+fn web_note(force: bool) -> String {
+    let when = if force {
+        "The user asked to check the answer on the web: before answering, search the web and check the facts against current sources, even if you think you already know the answer."
+    } else {
+        "You can search the web. Do it only when you cannot answer accurately from your own knowledge: fresh or changing facts (news, prices, exchange rates, weather, schedules, results, versions, anything after your training) or specific details you are unsure about. Do not search for things you know well: school tasks, math, code, translation, general knowledge."
+    };
+    format!("\n\nWeb (today is {}): {when} {SOURCES_RULE}", today())
+}
+
+/// Groq's Qwen has no search: it asks the app for one.
+fn groq_search_note(force: bool) -> String {
+    let when = if force {
+        "The user asked to check the answer on the web. Do not answer yourself:"
+    } else {
+        "You cannot browse, but the app can look things up for you. If an accurate answer needs fresh or exact facts you do not know for sure (news, prices, exchange rates, weather, schedules, results, events after your training), do not guess; instead"
+    };
+    format!("\n\nWeb (today is {}): {when} reply with one single line: <<<SEARCH>>> followed by the full question to look up, in the user's language and self-contained (include everything needed from the images and the dialog). Otherwise answer normally.", today())
+}
+
+/// After a failed search: answer from what the model knows, saying the facts may be old.
+const NO_WEB_NOTE: &str = "\n\nThe web search is not available right now. Answer from your own knowledge; if the facts may have changed since your training, say so in one short sentence. Do not write <<<SEARCH>>>.";
+
+/// The services that can look things up on the web (the "check on the web" button is shown for them).
+pub fn can_search(cfg: &Config, p: Provider) -> bool {
+    match p {
+        Provider::Gemini | Provider::Groq | Provider::Claude | Provider::Codex | Provider::Agy => true,
+        _ => cfg.custom_url.trim() == CLAUDE_CLI_URL,
+    }
+}
+
+#[derive(Default)]
+struct WebFound {
+    searched: bool,
+    /// pages the answer was built on (fetched or cited by the service)
+    used: Vec<crate::md::Source>,
+    /// search results: shown only when nothing better is known
+    seen: Vec<crate::md::Source>,
+}
+
+thread_local! {
+    static WEB: std::cell::RefCell<WebFound> = std::cell::RefCell::new(WebFound::default());
+}
+
+fn web_reset() {
+    WEB.with(|w| *w.borrow_mut() = WebFound::default());
+}
+fn web_searched() {
+    WEB.with(|w| w.borrow_mut().searched = true);
+}
+fn web_used(title: &str, url: &str) {
+    WEB.with(|w| {
+        let mut w = w.borrow_mut();
+        w.searched = true;
+        crate::md::add_source(&mut w.used, title, url);
+    });
+}
+fn web_seen(title: &str, url: &str) {
+    WEB.with(|w| {
+        let mut w = w.borrow_mut();
+        w.searched = true;
+        crate::md::add_source(&mut w.seen, title, url);
+    });
+}
+
+/// Every {"url": …, "title": …} somewhere inside a piece of JSON (Groq's search results).
+fn web_seen_in(v: &Value) {
+    match v {
+        Value::Object(m) => {
+            if let Some(u) = m.get("url").and_then(Value::as_str) {
+                web_seen(m.get("title").and_then(Value::as_str).unwrap_or(""), u);
+            }
+            m.values().for_each(web_seen_in);
+        }
+        Value::Array(a) => a.iter().for_each(web_seen_in),
+        _ => {}
+    }
+}
+
+/// The answer with one clean sources line at the end, when the web was used.
+/// `trust_text`: links the model wrote itself are real (it read the pages); Gemini only cites
+/// through its search data, its own links may be made up.
+fn web_finish(text: String, trust_text: bool) -> String {
+    let (body, written) = crate::md::split_sources(&text);
+    let found = WEB.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    if !found.searched && written.is_none() {
+        return body;
+    }
+    let mut list = found.used;
+    if trust_text {
+        for s in written.unwrap_or_default() {
+            crate::md::add_source(&mut list, &s.title, &s.url);
+        }
+    }
+    if list.is_empty() {
+        list = found.seen.into_iter().take(5).collect();
+    }
+    list.truncate(8);
+    let body = crate::md::drop_link_lines(&body);
+    format!("{}\n{}", body.trim_end(), crate::md::sources_line(&list))
+}
+
 /// The user's own prompt wins everywhere (overlay too); otherwise the overlay keeps its short one.
-fn system_prompt(cfg: &Config, simple: bool) -> String {
+/// `web`: the note about searching ("" for a service without it).
+fn system_prompt(cfg: &Config, r: &Request, simple: bool, web: &str) -> String {
+    if r.agent {
+        return AGENT_PROMPT.to_string();
+    }
     let custom = cfg.prompt.trim();
     let base = if !custom.is_empty() {
         custom
@@ -101,10 +219,10 @@ fn system_prompt(cfg: &Config, simple: bool) -> String {
     };
     let lang = if crate::i18n::is_en() { ENGLISH_NOTE } else { RUSSIAN_NOTE };
     if simple {
-        return format!("{base}{lang}");
+        return format!("{base}{web}{lang}");
     }
     // the language rule goes last, so that nothing before it can override it
-    format!("{base}{FORMAT_NOTE}{LEAD_NOTE}{lang}")
+    format!("{base}{FORMAT_NOTE}{LEAD_NOTE}{web}{lang}")
 }
 
 const REJECT_NOTE: &str = "Your previous answer was wrong or not good enough. Reconsider the task carefully and answer again. Do not repeat the same answer unless you have checked that it is correct.";
@@ -136,9 +254,27 @@ pub struct Request {
     pub rejected: Vec<String>,
     /// the question (or the note to the selected text) was spoken: a speech transcription
     pub voice: bool,
+    /// "check on the web": search before answering, whatever the model thinks it knows
+    pub web: bool,
+    /// a voice command worked out (what to do, where to click, what to draw): `text` is the whole
+    /// task as written by the app, the answer is JSON, none of the chat's rules apply
+    pub agent: bool,
 }
 
-const VOICE_NOTE: &str = "(The user's words below were spoken and turned into text automatically; there may be recognition errors, so read them by their sense.)
+/// The rules for voice commands: no chat formatting, the task's own format only.
+pub const AGENT_IN_ENGLISH: &str = "The program's interface is in English: write every text meant for the user (say, text, hint, why, ask, the result) \
+in English, even where Russian is asked for above. Text to be typed for the user stays in the language they asked for.";
+
+const AGENT_PROMPT: &str = "You are the brain of a voice assistant that controls the user's Windows PC. \
+The user speaks Russian; speech recognition makes mistakes, so read every phrase by its sense and by the context given \
+(the window in front, what was done just before). Think carefully: correctness matters more than speed. \
+Follow the task's instructions exactly and reply only in the format it asks for (usually one JSON object), with no Markdown, \
+no code fences and no explanations around it.";
+
+const VOICE_NOTE: &str = "(The user's words below were spoken and turned into text automatically; there may be recognition errors, so read them by their sense. \
+You are the voice side of the Nortex Assist app on the user's Windows computer: the app itself plays music, opens sites and presses buttons. \
+Never say you cannot control the computer; if the user says something did not work, say briefly what to say or try instead. \
+Nothing was done about this phrase: never say that you moved, opened, changed or switched on anything.)
 ";
 
 /// API origin; debug builds can point it at a local mock server for testing.
@@ -182,6 +318,8 @@ pub fn sanitize(r: &Request) -> Result<Request, String> {
         history: r.history.iter().skip(skip(r.history.len(), 40)).map(|t| Turn { model: t.model, text: take_chars(&t.text, 12000) }).collect(),
         rejected: r.rejected.iter().skip(skip(r.rejected.len(), 3)).map(|t| take_chars(t, 12000)).collect(),
         voice: r.voice,
+        web: r.web,
+        agent: r.agent,
     };
     if out.text.trim().is_empty() && out.images.is_empty() && out.files.is_empty() && out.extra.trim().is_empty() {
         return Err(crate::i18n::tr("Пустой запрос"));
@@ -195,7 +333,13 @@ fn wants_detail(cfg: &Config, r: &Request) -> bool {
 }
 
 pub fn is_detailed(r: &Request) -> bool {
-    Regex::new(EXPLANATION_RE).map(|re| re.is_match(&format!("{}\n{}", r.text, r.extra))).unwrap_or(false)
+    wants_explanation(&r.text) || wants_explanation(&r.extra)
+}
+
+/// "Объясни", "подробно", "по шагам"…: the explanation is what is asked for.
+pub fn wants_explanation(q: &str) -> bool {
+    static RE: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| Regex::new(EXPLANATION_RE).ok());
+    RE.as_ref().is_some_and(|re| re.is_match(q))
 }
 
 fn mime_of(b64: &str) -> &'static str {
@@ -222,6 +366,10 @@ pub const TRANSLATE_NOTE: &str = "Translate all the text in the image. If the te
 pub const OCR_NOTE: &str = "Copy out all the text in the image exactly as written, in its original language, keeping the line breaks. Output only that text, without any comments or formatting.";
 
 fn image_question(r: &Request) -> String {
+    // a voice command's task is written in full by the app; the pictures go along as they are
+    if r.agent {
+        return r.text.clone();
+    }
     let q = image_question_inner(r);
     if r.voice { format!("{VOICE_NOTE}{q}") } else { q }
 }
@@ -398,9 +546,278 @@ fn limit_like(e: &str) -> bool {
     re_is(r"429|rate[_ ]limit|quota|too many requests|request too large|reduce max_tokens|502|503|504|overload|temporarily unavailable|high demand|RESOURCE_EXHAUSTED|не более трёх изображений|at most three images", e)
 }
 
+/// One pool of connections for the requests that must be quick: the TLS handshake with Groq
+/// (0.1–0.3 s) is done once and kept, not repeated on every phrase. (`ureq::post` makes a new
+/// agent, and so a new connection, every time.)
+pub fn http() -> &'static ureq::Agent {
+    static A: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    A.get_or_init(|| ureq::AgentBuilder::new().max_idle_connections_per_host(4).timeout_connect(Duration::from_secs(8)).build())
+}
+
+/// A connection reused after a long pause may have been closed by the server: worth one more try.
+pub fn stale_connection(e: &ureq::Error) -> bool {
+    matches!(e, ureq::Error::Transport(t) if t.kind() == ureq::ErrorKind::Io || t.kind() == ureq::ErrorKind::ConnectionFailed)
+}
+
+/// The quick brain of voice commands: a big model on Groq's fast chips (~0.5 s for a whole answer).
+/// gpt-oss-20b was tried (17.12) and dropped: as quick, but sure of wrong things ("the capital of
+/// Australia is Sydney"); at the limit Claude answers instead.
+/// Each has its own free limit at Groq: the second takes over when the first is used up.
+/// Qwen 3.8 on 14 test phrases (17.12): every answer right, 0.37 s; gpt-oss-20b got facts and names wrong.
+pub const FAST_AGENT_MODELS: [&str; 2] = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"];
+
+/// A model that hit its limit is not asked again until then ("Please try again in 7.5s").
+static LIMITED: std::sync::Mutex<Vec<(&'static str, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
+fn limited(model: &str) -> bool {
+    LIMITED.lock().map(|l| l.iter().any(|(m, until)| *m == model && std::time::Instant::now() < *until)).unwrap_or(false)
+}
+
+fn mark_limited(model: &'static str, err: &str) {
+    // "try again in 7.56s" / "in 1m2.5s"; unknown: 20 s
+    let secs = err.split("try again in ").nth(1).and_then(|t| {
+        let t = t.split([' ', ',']).next()?;
+        let (m, s) = t.split_once('m').map_or((0.0, t), |(m, s)| (m.parse::<f64>().unwrap_or(0.0), s));
+        Some(m * 60.0 + s.trim_end_matches('s').parse::<f64>().unwrap_or(20.0))
+    });
+    let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(secs.unwrap_or(20.0).clamp(1.0, 120.0));
+    if let Ok(mut l) = LIMITED.lock() {
+        l.retain(|(m, _)| *m != model);
+        l.push((model, until));
+    }
+}
+/// Off: every voice command goes to Claude (slower, as before 17.12).
+const FAST_AGENT_ON: bool = true;
+
+const FAST_NOTE: &str = "\n\nYou are the fast first pass. Answer by yourself whenever you understand what to do — that is almost always. \
+Pass the task on to a slower, smarter model only when you really cannot do it well: the phrase makes no sense to you even with the context, \
+the answer depends on seeing the screen, or it needs long careful reasoning. To pass it on, reply exactly {\"do\":\"hard\"} \
+(or the single word HARD when the task asks for something other than JSON). \
+Writing a program, making files or working on a project is always {\"do\":\"task\"} (Claude Code does it), never steps of your own.";
+
+fn is_hard(reply: &str) -> bool {
+    let t = reply.trim();
+    t.eq_ignore_ascii_case("hard") || re_is(r#""do"\s*:\s*"hard""#, t)
+}
+
+/// The phrase worked out by Groq's fast model; Err when it passed the task on or failed.
+pub fn fast_agent(cfg: &Config, model: &str, text: &str) -> Result<String, String> {
+    let key = cfg.key_of(Provider::Groq).trim().to_string();
+    if key.is_empty() {
+        return Err("no Groq key".into());
+    }
+    let base = origin("NORTEX_GROQ_ORIGIN", GROQ_ORIGIN);
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": format!("{AGENT_PROMPT}{FAST_NOTE}") },
+            { "role": "user", "content": text },
+        ],
+        "temperature": 0.3,
+        "max_completion_tokens": 2000,
+        "stream": false,
+    });
+    if model.starts_with("openai/gpt-oss") {
+        body["reasoning_effort"] = json!("low");
+        body["include_reasoning"] = json!(false);
+    } else if model.starts_with("qwen/") {
+        body["reasoning_effort"] = json!("none");
+        body["reasoning_format"] = json!("hidden");
+    }
+    let body = body.to_string();
+    let send = || {
+        authorized(http().post(&format!("{base}/chat/completions")), &base, &key)
+            .set("content-type", "application/json")
+            .timeout(Duration::from_secs(12))
+            .send_string(&body)
+    };
+    let resp = match send() {
+        Err(e) if stale_connection(&e) => send(),
+        r => r,
+    }
+    .map_err(transport_error)?;
+    let j: Value = resp.into_json().map_err(|e| e.to_string())?;
+    // the repeated beginning is not counted in the free limit
+    crate::logging::trace(&format!("  {model}: {} токенов, из них повторных {}", j["usage"]["prompt_tokens"], j["usage"]["prompt_tokens_details"]["cached_tokens"]));
+    let answer = j["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string();
+    if answer.is_empty() {
+        return Err("empty".into());
+    }
+    if is_hard(&answer) {
+        return Err("hard".into());
+    }
+    Ok(answer)
+}
+
+/// Before a voice command: the connection to Groq opened and a Claude Code started in advance,
+/// while the user is still speaking. Cheap to call often.
+pub fn warm_up(cfg: &Config) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(20)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    crate::local_stt::preload();
+    let key = cfg.key_of(Provider::Groq).trim().to_string();
+    let has_groq = !key.is_empty();
+    if has_groq {
+        std::thread::spawn(move || {
+            let base = origin("NORTEX_GROQ_ORIGIN", GROQ_ORIGIN);
+            // the answer read to the end, so that the connection goes back to the pool
+            if let Ok(r) = authorized(http().get(&format!("{base}/models")), &base, &key).timeout(Duration::from_secs(8)).call() {
+                let _ = r.into_string();
+            }
+        });
+    }
+    // with a Groq key the fast models answer first: Claude Code waits ready (175 MB) only when it was
+    // needed lately or Groq is used up, otherwise it would sit in memory for nothing
+    let groq_first = has_groq && FAST_AGENT_ON && FAST_AGENT_MODELS.iter().any(|m| !limited(m));
+    if cli_installed(Provider::Claude) && (!groq_first || claude_agent_recent()) {
+        claude_spare_fill(AGENT_CLAUDE_MODEL, "medium", AGENT_PROMPT);
+    }
+}
+
+/// When a voice command last had to go to Claude.
+static CLAUDE_AGENT_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn claude_agent_recent() -> bool {
+    CLAUDE_AGENT_AT.lock().map(|t| t.is_some_and(|t| t.elapsed() < Duration::from_secs(10 * 60))).unwrap_or(false)
+}
+
+/// Before solving on the screen with another model than Sonnet: Claude Code started for it.
+pub fn warm_study(cfg: &Config) {
+    let m = study_model(cfg);
+    if m != AGENT_CLAUDE_MODEL && cli_installed(Provider::Claude) {
+        claude_spare_fill(&m, "medium", AGENT_PROMPT);
+    }
+}
+
+const AGENT_CLAUDE_MODEL: &str = "sonnet";
+
 /// The chosen service first; when it cannot answer and nothing has been shown yet, the same
 /// question (with the pictures and the dialog) goes to the spare services in turn. The next
 /// question starts with the chosen service again.
+/// A voice command: first Groq's fast model (when there is a Groq key and no picture); what it
+/// cannot do well goes to the strongest service at hand — Claude Sonnet through Claude Code when
+/// it is installed, otherwise the chosen one.
+pub fn ask_agent(cfg: &Config, text: String, images: Vec<String>) -> Result<String, String> {
+    ask_agent_model(cfg, text, images, AGENT_CLAUDE_MODEL)
+}
+
+/// The Claude model for solving on the screen: the one chosen on the Claude card when Claude is the
+/// chosen service (Haiku is quicker, Sonnet surer), otherwise Sonnet.
+pub fn study_model(cfg: &Config) -> String {
+    if cfg.provider() == Provider::Claude {
+        cfg.claude_model().to_string()
+    } else {
+        AGENT_CLAUDE_MODEL.to_string()
+    }
+}
+
+/// Who answered last and what turned the voice into text, for the small label on the card.
+static BY: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
+static STT: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+pub fn note_by(who: &str) {
+    if let Ok(mut b) = BY.lock() {
+        *b = Some((who.to_string(), std::time::Instant::now()));
+    }
+}
+
+pub fn note_stt(how: &str) {
+    if let Ok(mut b) = STT.lock() {
+        *b = Some((how.to_string(), std::time::Instant::now()));
+    }
+}
+
+/// "Claude Sonnet · на компьютере": who answered and what recognised the phrase heard at `since`
+/// (the recognition comes a moment before the phrase is known).
+pub fn label_since(since: std::time::Instant) -> String {
+    let fresh = |m: &std::sync::Mutex<Option<(String, std::time::Instant)>>, back: u64| {
+        m.lock().ok().and_then(|b| b.clone()).filter(|(_, at)| *at + Duration::from_secs(back) >= since).map(|(s, _)| s)
+    };
+    [fresh(&BY, 0), fresh(&STT, 15)].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+}
+
+/// The name on the label: the model, not the service ("Qwen", "Claude Sonnet").
+pub fn who(cfg: &Config, p: Provider) -> String {
+    let cap = |m: &str| m.chars().next().map(|c| c.to_uppercase().collect::<String>() + &m[c.len_utf8()..]).unwrap_or_default();
+    match p {
+        Provider::Groq => short_model(&cfg.model).unwrap_or_else(|| "Qwen".into()),
+        Provider::Claude => format!("Claude {}", cap(cfg.claude_model())),
+        _ => cfg.name_of(p),
+    }
+}
+
+/// "openai/gpt-oss-120b" → "gpt-oss", "qwen/qwen3.8-27b" → "Qwen".
+pub fn short_model(model: &str) -> Option<String> {
+    let m = model.rsplit('/').next().unwrap_or(model).to_lowercase();
+    if m.is_empty() {
+        None
+    } else if m.starts_with("qwen") {
+        Some("Qwen".into())
+    } else if m.starts_with("gpt-oss") {
+        Some("gpt-oss".into())
+    } else if m.starts_with("llama") {
+        Some("Llama".into())
+    } else {
+        None
+    }
+}
+
+/// `ask_agent` with Claude's model given.
+pub fn ask_agent_model(cfg: &Config, text: String, images: Vec<String>, claude_model: &str) -> Result<String, String> {
+    // at the end: the beginning has to stay the same for every request
+    let text = if crate::i18n::is_en() { format!("{text}\n\n{AGENT_IN_ENGLISH}") } else { text };
+    if FAST_AGENT_ON && images.is_empty() && !cfg.key_of(Provider::Groq).trim().is_empty() {
+        let t = std::time::Instant::now();
+        // Groq's free limit is per model (about 8000 tokens a minute, 2–3 commands): the next model then
+        for model in FAST_AGENT_MODELS {
+            if limited(model) {
+                crate::logging::trace(&format!("  {model} пропущен: ещё лимит"));
+                continue;
+            }
+            match fast_agent(cfg, model, &text) {
+                Ok(r) => {
+                    note_by(&short_model(model).unwrap_or_else(|| model.to_string()));
+                    crate::logging::log_err(&format!("agent: {} chars from {model} in {} ms", r.len(), t.elapsed().as_millis()));
+                    crate::logging::trace(&format!("  {model} за {} мс: {r}", t.elapsed().as_millis()));
+                    return Ok(r);
+                }
+                Err(e) => {
+                    crate::logging::log_err(&format!("agent: {model} gave it on ({}) after {} ms", take_chars(&e, 120), t.elapsed().as_millis()));
+                    crate::logging::trace(&format!("  {model} отказался за {} мс: {}", t.elapsed().as_millis(), take_chars(&e, 80)));
+                    if !limit_like(&e) {
+                        break;
+                    }
+                    mark_limited(model, &e);
+                }
+            }
+        }
+    }
+    let mut c = cfg.clone();
+    c.overlay_mode = false;
+    if cli_installed(Provider::Claude) {
+        if let Ok(mut t) = CLAUDE_AGENT_AT.lock() {
+            *t = Some(std::time::Instant::now());
+        }
+        c.provider = Provider::Claude.id().to_string();
+        c.claude_model = claude_model.into();
+    }
+    let n_img = images.len();
+    let req = Request { text, images, agent: true, ..Default::default() };
+    let t = std::time::Instant::now();
+    let r = ask(&c, &req, &|_| {}, &|| false).inspect_err(|e| crate::logging::trace(&format!("  ошибка за {} мс: {}", t.elapsed().as_millis(), take_chars(e, 120))))?;
+    let by = r.fallback.as_ref().map_or(c.name_of(c.provider()), |h| h.by.clone());
+    crate::logging::log_err(&format!("agent: {} chars from {by}", r.text.len()));
+    crate::logging::trace(&format!("  {by} ({n_img} картинок) за {} мс: {}", t.elapsed().as_millis(), r.text.trim()));
+    Ok(r.text)
+}
+
 pub fn ask(cfg: &Config, req: &Request, on_chunk: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<Reply, String> {
     let req = sanitize(req)?;
     let main = cfg.provider();
@@ -413,7 +830,10 @@ pub fn ask(cfg: &Config, req: &Request, on_chunk: &dyn Fn(&str), cancel: &dyn Fn
     // with nowhere to switch to, waiting for the limit to pass is worth it
     let first = ask_one(cfg, main, &req, spares.is_empty(), &started, &cb, cancel);
     let err = match first {
-        Ok(text) => return Ok(Reply { text, fallback: None }),
+        Ok(text) => {
+            note_by(&who(cfg, main));
+            return Ok(Reply { text, fallback: None });
+        }
         Err(e) => e,
     };
     if cancel() || started.get() {
@@ -431,7 +851,10 @@ pub fn ask(cfg: &Config, req: &Request, on_chunk: &dyn Fn(&str), cancel: &dyn Fn
     let mut tried: Vec<String> = Vec::new();
     for p in spares {
         match ask_one(cfg, p, &req, false, &started, &cb, cancel) {
-            Ok(text) => return Ok(Reply { text, fallback: Some(Handover { why, by: cfg.name_of(p), from: cfg.name_of(main) }) }),
+            Ok(text) => {
+                note_by(&who(cfg, p));
+                return Ok(Reply { text, fallback: Some(Handover { why, by: cfg.name_of(p), from: cfg.name_of(main) }) });
+            }
             Err(e) => {
                 if cancel() || started.get() {
                     return Err(explain_for(cfg, p, &e));
@@ -448,18 +871,26 @@ pub fn ask(cfg: &Config, req: &Request, on_chunk: &dyn Fn(&str), cancel: &dyn Fn
 fn ask_one(cfg: &Config, p: Provider, req: &Request, patient: bool, started: &Cell<bool>, cb: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<String, String> {
     let mut cap: Option<u32> = None;
     let mut think = true;
+    let mut search = true;
     for attempt in 1.. {
+        web_reset();
         let res = match p {
-            Provider::Gemini => gemini_once(cfg, req, think, cb, cancel),
+            Provider::Gemini => gemini_once(cfg, req, think, search, cb, cancel),
             Provider::Claude => claude_cli_once(cfg, req, cfg.claude_model(), think, cb, cancel),
             Provider::Codex => codex_once(cfg, req, think, cb, cancel),
             Provider::Agy => agy_once(cfg, req, cb, cancel),
             _ => chat_once(cfg, p, req, cap, think, cb, cancel),
         };
         let e = match res {
-            Ok(a) => return Ok(a),
+            Ok(a) => return Ok(web_finish(a, p != Provider::Gemini)),
             Err(e) => e,
         };
+        // a model or an account without Google Search: the same question without it
+        if p == Provider::Gemini && search && !started.get() && !cancel() && !limit_like(&e) && re_is(r"google_search|grounding|search tool|tool.*not (supported|enabled)|not supported.*tool", &e) {
+            crate::logging::log_err(&format!("gemini without search: {}", take_chars(&e, 200)));
+            search = false;
+            continue;
+        }
         // the long thinking used up the whole answer size and nothing was left for the answer
         // itself: the same question again, answered straight away
         if e == THOUGHT_TOO_LONG {
@@ -649,7 +1080,7 @@ fn timeout_for(deliberate: bool, simple: bool) -> Duration {
     Duration::from_secs(if deliberate { 90 } else if simple { 20 } else { 30 })
 }
 
-fn gemini_once(cfg: &Config, r: &Request, think: bool, on_chunk: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<String, String> {
+fn gemini_once(cfg: &Config, r: &Request, think: bool, search: bool, on_chunk: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<String, String> {
     if cfg.gemini_key.is_empty() {
         return Err(crate::i18n::tr("API-ключ не задан. Открой настройки."));
     }
@@ -682,17 +1113,22 @@ fn gemini_once(cfg: &Config, r: &Request, think: bool, on_chunk: &dyn Fn(&str), 
     };
     // with Gemini the thinking counts towards this size, so a deep answer gets more room
     let max_tokens = if simple { 512 } else if deep { 8192 } else if deliberate { 4096 } else { 2048 };
-    let body = json!({
-        "systemInstruction": { "parts": [{ "text": system_prompt(cfg, simple) }] },
+    let web = if search { web_note(r.web) } else { String::new() };
+    let mut body = json!({
+        "systemInstruction": { "parts": [{ "text": system_prompt(cfg, r, simple, &web) }] },
         "contents": contents,
         "generationConfig": { "maxOutputTokens": max_tokens, "thinkingConfig": thinking },
     });
+    // Google Search: the model decides itself when to use it
+    if search {
+        body["tools"] = json!([{ "google_search": {} }]);
+    }
 
     let url = format!("{}/v1beta/models/{model}:streamGenerateContent?alt=sse", origin("NORTEX_GEMINI_ORIGIN", GEMINI_ORIGIN));
     let resp = ureq::post(&url)
         .set("content-type", "application/json")
         .set("x-goog-api-key", &cfg.gemini_key)
-        .timeout(timeout_for(deliberate, simple))
+        .timeout(timeout_for(deliberate, simple) + if search { Duration::from_secs(15) } else { Duration::ZERO })
         .send_string(&body.to_string())
         .map_err(transport_error)?;
 
@@ -708,6 +1144,15 @@ fn gemini_once(cfg: &Config, r: &Request, think: bool, on_chunk: &dyn Fn(&str), 
         let cand = &j["candidates"][0];
         if let Some(f) = cand["finishReason"].as_str() {
             reason = f.to_string();
+        }
+        let g = &cand["groundingMetadata"];
+        if g["webSearchQueries"].as_array().is_some_and(|q| !q.is_empty()) {
+            web_searched();
+        }
+        for c in g["groundingChunks"].as_array().into_iter().flatten() {
+            if let Some(u) = c["web"]["uri"].as_str() {
+                web_used(c["web"]["title"].as_str().unwrap_or(""), u);
+            }
         }
         if let Some(parts) = cand["content"]["parts"].as_array() {
             let t: String = parts
@@ -737,9 +1182,90 @@ fn gemini_once(cfg: &Config, r: &Request, think: bool, on_chunk: &dyn Fn(&str), 
     Ok(out)
 }
 
+/// Groq's model that searches the web by itself (text only).
+const GROQ_WEB_MODEL: &str = "groq/compound";
+
+/// Groq or an own service. Groq's Qwen cannot search: when it answers "<<<SEARCH>>> question"
+/// (or the user asked to check on the web), the question goes to Groq's searching model; when
+/// that fails, Qwen answers from what it knows.
+fn chat_once(cfg: &Config, p: Provider, r: &Request, cap: Option<u32>, think: bool, on_chunk: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<String, String> {
+    if p != Provider::Groq {
+        return chat_run(cfg, p, r, cap, think, "", on_chunk, cancel);
+    }
+    let query = if r.web && r.images.is_empty() {
+        image_question(r)
+    } else {
+        let a = chat_run(cfg, p, r, cap, think, &groq_search_note(r.web), on_chunk, cancel)?;
+        match a.find(crate::md::SEARCH_MARK) {
+            None => return Ok(a),
+            Some(i) => {
+                let q = a[i + crate::md::SEARCH_MARK.len()..].trim().to_string();
+                if q.is_empty() { image_question(r) } else { q }
+            }
+        }
+    };
+    match groq_web(cfg, r, &query, on_chunk, cancel) {
+        Ok(a) => Ok(a),
+        Err(e) if cancel() => Err(e),
+        Err(e) => {
+            crate::logging::log_err(&format!("groq web search failed: {}", take_chars(&e, 200)));
+            web_reset();
+            chat_run(cfg, p, r, cap, think, NO_WEB_NOTE, on_chunk, cancel)
+        }
+    }
+}
+
+/// The question, already worded by Qwen (or typed by the user), to Groq's searching model.
+fn groq_web(cfg: &Config, r: &Request, query: &str, on_chunk: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<String, String> {
+    let key = cfg.key_of(Provider::Groq).trim().to_string();
+    let base = origin("NORTEX_GROQ_ORIGIN", GROQ_ORIGIN);
+    let detailed = wants_detail(cfg, r);
+    let simple = cfg.overlay_mode && !detailed;
+    let mut messages = vec![json!({ "role": "system", "content": system_prompt(cfg, r, simple, &web_note(true)) })];
+    messages.extend(r.history.iter().map(|t| json!({ "role": if t.model { "assistant" } else { "user" }, "content": t.text })));
+    messages.push(json!({ "role": "user", "content": query }));
+    let body = json!({
+        "model": GROQ_WEB_MODEL,
+        "messages": messages,
+        "stream": true,
+        "max_completion_tokens": if simple { 512 } else if detailed { 4096 } else { 2048 },
+    });
+    let resp = authorized(ureq::post(&format!("{base}/chat/completions")), &base, &key)
+        .set("content-type", "application/json")
+        .timeout(Duration::from_secs(60))
+        .send_string(&body.to_string())
+        .map_err(transport_error)?;
+    web_searched();
+    let mut answer = String::new();
+    read_sse(resp, cancel, |data| {
+        if data.is_empty() || data == "[DONE]" {
+            return Ok(());
+        }
+        let Ok(j) = serde_json::from_str::<Value>(data) else { return Ok(()) };
+        if let Some(err) = j.get("error") {
+            return Err(err["message"].as_str().unwrap_or("stream error").to_string());
+        }
+        let choice = &j["choices"][0];
+        web_seen_in(&choice["delta"]["executed_tools"]);
+        web_seen_in(&choice["message"]["executed_tools"]);
+        if let Some(piece) = choice["delta"]["content"].as_str().filter(|s| !s.is_empty()) {
+            answer.push_str(piece);
+            on_chunk(&answer);
+        }
+        Ok(())
+    })?;
+    let answer = answer.trim().to_string();
+    if answer.is_empty() {
+        return Err(crate::i18n::tr("Groq вернул пустой ответ."));
+    }
+    Ok(answer)
+}
+
 /// Groq or an own service: they all speak the OpenAI chat format.
 /// `cap`: a smaller output limit, used after the service refused the usual one for its token limit.
-fn chat_once(cfg: &Config, p: Provider, r: &Request, cap: Option<u32>, think: bool, on_chunk: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<String, String> {
+/// `note`: added to the instructions (the web rules for Groq).
+#[allow(clippy::too_many_arguments)]
+fn chat_run(cfg: &Config, p: Provider, r: &Request, cap: Option<u32>, think: bool, note: &str, on_chunk: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<String, String> {
     let name = cfg.name_of(p);
     let (base, model) = match p {
         Provider::Groq => (origin("NORTEX_GROQ_ORIGIN", GROQ_ORIGIN), GROQ_MODEL.to_string()),
@@ -767,7 +1293,7 @@ fn chat_once(cfg: &Config, p: Provider, r: &Request, cap: Option<u32>, think: bo
     let simple = cfg.overlay_mode && !detailed;
     let deliberate = detailed;
     let another = !r.rejected.is_empty();
-    let system = system_prompt(cfg, simple);
+    let system = system_prompt(cfg, r, simple, note);
     // Qwen in Groq follows the rules better when they come with the question itself
     let question = if groq { format!("{system}\n\n{}", image_question(r)) } else { image_question(r) };
 
@@ -836,7 +1362,11 @@ fn chat_once(cfg: &Config, p: Provider, r: &Request, cap: Option<u32>, think: bo
         };
         if !piece.is_empty() {
             answer.push_str(&piece);
-            on_chunk(&answer);
+            // "<<<SEARCH>>> …" is a request to the app, not an answer: not shown
+            let t = answer.trim_start();
+            if !(crate::md::SEARCH_MARK.starts_with(t) || t.starts_with(crate::md::SEARCH_MARK)) {
+                on_chunk(&answer);
+            }
         }
         Ok(())
     })?;
@@ -861,11 +1391,11 @@ const CLAUDE_CLI_ON: bool = crate::config::CLAUDE_ON;
 pub const CLAUDE_CLI_URL: &str = "claude-code://local";
 
 /// `name`.exe in one of the folders of PATH.
-fn in_path(name: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn in_path(name: &str) -> Option<std::path::PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(format!("{name}.exe"))).find(|p| p.is_file())
 }
 
-fn claude_exe() -> Option<std::path::PathBuf> {
+pub(crate) fn claude_exe() -> Option<std::path::PathBuf> {
     dirs::home_dir().map(|h| h.join(".local").join("bin").join("claude.exe")).filter(|p| p.is_file()).or_else(|| in_path("claude"))
 }
 
@@ -923,7 +1453,7 @@ pub fn find_cli_programs() {
 }
 
 /// A failed question to Claude, ChatGPT or Gemini 4 in plain words: what to do about it.
-fn explain_cli(name: &str, msg: &str) -> Option<String> {
+pub(crate) fn explain_cli(name: &str, msg: &str) -> Option<String> {
     let n = [("name", name)];
     let t = crate::i18n::trf;
     if re_is(r"не установлен|не найден|not installed|not found", msg) {
@@ -960,30 +1490,130 @@ fn claude_cli_text(r: &Request) -> String {
     s
 }
 
+fn claude_spawn(model: &str, effort: &str, system: &str) -> Result<std::process::Child, String> {
+    use std::process::Stdio;
+    claude_command()?
+        .args(["-p", "--model", model, "--effort", effort, "--tools", "WebSearch,WebFetch", "--allowedTools", "WebSearch,WebFetch", "--safe-mode", "--no-session-persistence"])
+        .args(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
+        .arg("--system-prompt")
+        .arg(system)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|c| {
+            crate::native::die_with_us(&c);
+            c
+        })
+        .map_err(|_| claude_missing())
+}
+
+/// One Claude Code already started and waiting for its question. Older than this: started again
+/// (its login or settings may have changed meanwhile).
+struct ClaudeSpare {
+    child: std::process::Child,
+    key: String,
+    born: std::time::Instant,
+}
+static CLAUDE_SPARE: std::sync::Mutex<Option<ClaudeSpare>> = std::sync::Mutex::new(None);
+const SPARE_AGE: Duration = Duration::from_secs(20 * 60);
+
+fn spare_key(model: &str, effort: &str, system: &str) -> String {
+    format!("{model}|{effort}|{system}")
+}
+
+fn claude_spare_take(model: &str, effort: &str, system: &str) -> Option<std::process::Child> {
+    let mut slot = CLAUDE_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = slot.take()?;
+    if s.key == spare_key(model, effort, system) && s.born.elapsed() < SPARE_AGE && matches!(s.child.try_wait(), Ok(None)) {
+        return Some(s.child);
+    }
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+    None
+}
+
+/// Starts a Claude Code for the next question, in the background, unless a fresh one is waiting.
+fn claude_spare_fill(model: &str, effort: &str, system: &str) {
+    let key = spare_key(model, effort, system);
+    {
+        let mut slot = CLAUDE_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = slot.as_mut() {
+            if s.key == key && s.born.elapsed() < SPARE_AGE && matches!(s.child.try_wait(), Ok(None)) {
+                return;
+            }
+        }
+        if let Some(mut s) = slot.take() {
+            let _ = s.child.kill();
+            let _ = s.child.wait();
+        }
+    }
+    spare_reaper();
+    let (model, effort, system) = (model.to_string(), effort.to_string(), system.to_string());
+    std::thread::spawn(move || {
+        let Ok(child) = claude_spawn(&model, &effort, &system) else { return };
+        let mut slot = CLAUDE_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_mut() {
+            // two were started at once: one is enough
+            Some(_) => {
+                let mut c = child;
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            None => *slot = Some(ClaudeSpare { child, key, born: std::time::Instant::now() }),
+        }
+    });
+}
+
+/// One watcher: a waiting Claude Code older than SPARE_AGE is stopped (no voice command came).
+fn spare_reaper() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(60));
+            let mut slot = CLAUDE_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_mut().is_some_and(|s| s.born.elapsed() >= SPARE_AGE || !matches!(s.child.try_wait(), Ok(None))) {
+                if let Some(mut s) = slot.take() {
+                    let _ = s.child.kill();
+                    let _ = s.child.wait();
+                }
+            }
+        });
+    });
+}
+
+/// The waiting Claude Code is stopped when the app quits (and when a game starts).
+pub fn claude_spare_stop() {
+    if let Some(mut s) = CLAUDE_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = s.child.kill();
+        let _ = s.child.wait();
+    }
+}
+
 fn claude_cli_once(cfg: &Config, r: &Request, model: &str, think: bool, on_chunk: &dyn Fn(&str), cancel: &dyn Fn() -> bool) -> Result<String, String> {
     use std::io::Write;
-    use std::process::Stdio;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     let detailed = wants_detail(cfg, r);
     let simple = cfg.overlay_mode && !detailed;
-    let effort = if detailed && think { "medium" } else { "low" };
+    let effort = if (detailed || r.agent) && think { "medium" } else { "low" };
     let mut content = vec![];
     content.extend(r.images.iter().map(|i| json!({ "type": "image", "source": { "type": "base64", "media_type": mime_of(i), "data": i } })));
     content.push(json!({ "type": "text", "text": claude_cli_text(r) }));
     let line = json!({ "type": "user", "message": { "role": "user", "content": content } }).to_string();
 
-    let mut child = claude_command()?
-        .args(["-p", "--model", model, "--effort", effort, "--tools", "", "--safe-mode", "--no-session-persistence"])
-        .args(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
-        .arg("--system-prompt")
-        .arg(system_prompt(cfg, simple))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| claude_missing())?;
+    let system = system_prompt(cfg, r, simple, &web_note(r.web));
+    // a voice command: the Claude Code started in advance (its start takes 1–2 s), and the next one
+    // is started right away for the next phrase
+    let spare = if r.agent { claude_spare_take(model, effort, &system) } else { None };
+    let mut child = match spare {
+        Some(c) => c,
+        None => claude_spawn(model, effort, &system)?,
+    };
+    if r.agent {
+        claude_spare_fill(model, effort, &system);
+    }
     {
         let mut stdin = child.stdin.take().ok_or("fetch failed: no stdin")?;
         stdin.write_all(line.as_bytes()).and_then(|_| stdin.write_all(b"\n")).map_err(|e| format!("fetch failed: {e}"))?;
@@ -994,7 +1624,7 @@ fn claude_cli_once(cfg: &Config, r: &Request, model: &str, think: bool, on_chunk
     let timed_out = Arc::new(AtomicBool::new(false));
     {
         let (child, done, timed_out) = (child.clone(), done.clone(), timed_out.clone());
-        let limit = timeout_for(detailed, simple) + Duration::from_secs(15); // + start of the program
+        let limit = timeout_for(detailed, simple) + Duration::from_secs(45); // + start of the program and the web
         std::thread::spawn(move || {
             let start = std::time::Instant::now();
             while !done.load(Ordering::Relaxed) {
@@ -1021,6 +1651,36 @@ fn claude_cli_once(cfg: &Config, r: &Request, model: &str, think: bool, on_chunk
         let Ok(l) = l else { break };
         let Ok(j) = serde_json::from_str::<Value>(&l) else { continue };
         match j["type"].as_str() {
+            // a look at the web: the text before it was only "let me check", the answer comes after
+            Some("assistant") => {
+                for c in j["message"]["content"].as_array().into_iter().flatten() {
+                    if c["type"] == "tool_use" {
+                        web_searched();
+                        answer.clear();
+                        if c["name"] == "WebFetch" {
+                            if let Some(u) = c["input"]["url"].as_str() {
+                                web_used("", u);
+                            }
+                        }
+                    }
+                }
+            }
+            // search results: "Links: [{"title":…,"url":…}, …]"
+            Some("user") => {
+                for c in j["message"]["content"].as_array().into_iter().flatten() {
+                    let text = match &c["content"] {
+                        Value::String(t) => t.clone(),
+                        Value::Array(a) => a.iter().filter_map(|x| x["text"].as_str()).collect(),
+                        _ => String::new(),
+                    };
+                    if let Some(i) = text.find("Links: [") {
+                        let mut de = serde_json::Deserializer::from_str(&text[i + 7..]).into_iter::<Value>();
+                        if let Some(Ok(v)) = de.next() {
+                            web_seen_in(&v);
+                        }
+                    }
+                }
+            }
             Some("stream_event") => {
                 let e = &j["event"];
                 if e["type"] == "content_block_delta" && e["delta"]["type"] == "text_delta" {
@@ -1161,7 +1821,7 @@ fn cli_run(mut cmd: std::process::Command, input: &str, limit: Duration, cancel:
 }
 
 fn cli_question(cfg: &Config, r: &Request, simple: bool, pictures: &[std::path::PathBuf], how: &str) -> String {
-    let mut s = format!("{}\n\n", system_prompt(cfg, simple));
+    let mut s = format!("{}\n\n", system_prompt(cfg, r, simple, &web_note(r.web)));
     if !pictures.is_empty() {
         let names: Vec<String> = pictures.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).collect();
         s.push_str(&format!("{how} {}. Never mention file names or folders in the answer.\n\n", names.join(", ")));
@@ -1239,7 +1899,7 @@ fn codex_once(cfg: &Config, r: &Request, think: bool, on_chunk: &dyn Fn(&str), c
     let pictures = cli_images(&dir, r);
     let question = cli_question(cfg, r, simple, &pictures, "The attached images are:");
     let mut cmd = hidden(&exe, &dir);
-    cmd.args(["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules", "-s", "read-only"])
+    cmd.args(["--search", "exec", "--json", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules", "-s", "read-only"])
         .arg("-C")
         .arg(&dir)
         .args(["-m", cfg.codex_model()])
@@ -1250,7 +1910,15 @@ fn codex_once(cfg: &Config, r: &Request, think: bool, on_chunk: &dyn Fn(&str), c
     }
     cmd.arg("-");
     let (mut answer, mut error) = (String::new(), None::<String>);
-    cli_run(cmd, &question, timeout_for(detailed, simple) + Duration::from_secs(20), cancel, &mut |j| {
+    cli_run(cmd, &question, timeout_for(detailed, simple) + Duration::from_secs(50), cancel, &mut |j| {
+        if j["item"]["type"] == "web_search" {
+            web_searched();
+            for x in j["item"]["results"].as_array().into_iter().flatten() {
+                if let Some(u) = x["url"].as_str() {
+                    web_seen(x["title"].as_str().unwrap_or(""), u);
+                }
+            }
+        }
         match j["type"].as_str() {
             Some("item.completed") if j["item"]["type"] == "agent_message" => {
                 answer = j["item"]["text"].as_str().unwrap_or("").to_string();
@@ -1307,7 +1975,7 @@ fn agy_once(cfg: &Config, r: &Request, on_chunk: &dyn Fn(&str), cancel: &dyn Fn(
     let dir = cli_dir("nortex-agy");
     let pictures = cli_images(&dir, r);
     let question = cli_question(cfg, r, simple, &pictures, "The user attached screenshots as files in the current folder; open each with your file tool before answering:");
-    let limit = timeout_for(detailed, simple) + Duration::from_secs(25); // + reading the pictures
+    let limit = timeout_for(detailed, simple) + Duration::from_secs(55); // + reading the pictures and the web
     let mut cmd = hidden(&agy_exe().ok_or_else(agy_missing)?, &dir);
     cmd.args(["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--model", cfg.agy_model()])
         .args(["--print-timeout", &format!("{}s", limit.as_secs()), "-p", ""]);
@@ -1317,6 +1985,9 @@ fn agy_once(cfg: &Config, r: &Request, on_chunk: &dyn Fn(&str), cancel: &dyn Fn(
         match j["event"].as_str() {
             Some("step_update") => {
                 let s = &j["step_update"];
+                if s["step_type"] == "tool" && re_is(r"search|url|browser|web", s["tool_name"].as_str().unwrap_or("")) {
+                    web_searched();
+                }
                 if s["step_type"] == "agent_response" {
                     // a new reply after a tool step ("I'll look at the picture") starts over
                     let i = s["step_index"].as_i64().unwrap_or(0);
@@ -1357,6 +2028,18 @@ fn agy_once(cfg: &Config, r: &Request, on_chunk: &dyn Fn(&str), cancel: &dyn Fn(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn label_names() {
+        assert_eq!(short_model("openai/gpt-oss-120b").as_deref(), Some("gpt-oss"));
+        assert_eq!(short_model("qwen/qwen3.8-27b").as_deref(), Some("Qwen"));
+        assert_eq!(short_model("").as_deref(), None);
+        let t = std::time::Instant::now();
+        note_stt("на компьютере");
+        note_by("Claude Sonnet");
+        assert_eq!(label_since(t), "Claude Sonnet · на компьютере");
+    }
     use super::*;
 
     /// Errors of the cards without a key become a hint of what to do.
@@ -1418,6 +2101,113 @@ mod tests {
         assert!(chunks.get() > 1 && !r.text.is_empty());
     }
 
+    /// A stand-in for Groq and Gemini on this computer: Qwen asks for the web on "курс",
+    /// Groq's searching model answers with search results, Gemini answers with Google Search data.
+    fn web_mock() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", l.local_addr().unwrap());
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 65536];
+                // headers, then the body by its length
+                let body = loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break String::new();
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(i) = text.find("\r\n\r\n") {
+                        let len: usize = text.lines().find_map(|h| h.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+                        if buf.len() >= i + 4 + len {
+                            break String::from_utf8_lossy(&buf[i + 4..]).to_string();
+                        }
+                    }
+                };
+                log.lock().unwrap().push(body.clone());
+                let events: Vec<Value> = if body.contains("generateContent") || body.contains("systemInstruction") {
+                    vec![
+                        json!({ "candidates": [{ "content": { "parts": [{ "text": "Сегодня 20,19 лея за евро." }] } }] }),
+                        json!({ "candidates": [{ "content": { "parts": [{ "text": "" }] }, "finishReason": "STOP", "groundingMetadata": { "webSearchQueries": ["курс евро"], "groundingChunks": [{ "web": { "uri": "https://vertexaisearch.cloud.google.com/r/1", "title": "bnm.md" } }] } }] }),
+                    ]
+                } else if body.contains(GROQ_WEB_MODEL) {
+                    vec![
+                        json!({ "choices": [{ "delta": { "content": "Курс НБМ: 20,19 лея." } }] }),
+                        json!({ "choices": [{ "delta": { "executed_tools": [{ "type": "search", "search_results": { "results": [{ "title": "Официальные курсы", "url": "https://bnm.md/ru/content/obmennye-stavki" }] } }] } }] }),
+                    ]
+                } else if body.contains("курс") && !body.contains("The web search is not available") {
+                    vec![json!({ "choices": [{ "delta": { "content": "<<<SEARCH>>> Курс евро к лею НБМ сегодня" } }] })]
+                } else {
+                    vec![json!({ "choices": [{ "delta": { "content": "Канберра.\n<<<NEXT>>> Почему?" } }] })]
+                };
+                let mut out = String::from("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
+                for e in events {
+                    out.push_str(&format!("data: {e}\n\n"));
+                }
+                out.push_str("data: [DONE]\n\n");
+                let _ = s.write_all(out.as_bytes());
+            }
+        });
+        (addr, seen)
+    }
+
+    /// Groq: Qwen asks for the web → Groq's searching model answers, its pages become the sources
+    /// line; a question it knows goes without search. Gemini: Google Search data → sources.
+    #[test]
+    fn web_search_flow() {
+        let (addr, seen) = web_mock();
+        std::env::set_var("NORTEX_GROQ_ORIGIN", &addr);
+        std::env::set_var("NORTEX_GEMINI_ORIGIN", &addr);
+        let groq = Config { provider: "groq".into(), groq_key: "gsk_test".into(), auto_switch: Some(false), ..Default::default() };
+        let shown = std::cell::RefCell::new(Vec::<String>::new());
+        let r = ask(&groq, &Request { text: "Какой сегодня курс евро?".into(), ..Default::default() }, &|t| shown.borrow_mut().push(t.to_string()), &|| false).unwrap();
+        let (body, src) = crate::md::split_sources(&r.text);
+        assert_eq!(body, "Курс НБМ: 20,19 лея.");
+        assert_eq!(src.unwrap()[0].url, "https://bnm.md/ru/content/obmennye-stavki");
+        assert!(shown.borrow().iter().all(|t| !t.contains("SEARCH")), "the request for the web is never shown");
+        let calls = seen.lock().unwrap().clone();
+        assert!(calls.iter().any(|b| b.contains(GROQ_WEB_MODEL) && b.contains("Курс евро к лею НБМ сегодня")), "the worded question goes to the searching model");
+
+        let r = ask(&groq, &Request { text: "Столица Австралии?".into(), ..Default::default() }, &|_| {}, &|| false).unwrap();
+        assert_eq!(crate::md::split_sources(&r.text).1, None);
+
+        // the button: straight to the searching model
+        let n = seen.lock().unwrap().len();
+        let r = ask(&groq, &Request { text: "Столица Австралии?".into(), web: true, ..Default::default() }, &|_| {}, &|| false).unwrap();
+        assert!(crate::md::split_sources(&r.text).1.is_some());
+        assert_eq!(seen.lock().unwrap().len(), n + 1);
+
+        let gem = Config { provider: "gemini".into(), gemini_key: "test".into(), auto_switch: Some(false), ..Default::default() };
+        let r = ask(&gem, &Request { text: "Курс евро?".into(), ..Default::default() }, &|_| {}, &|| false).unwrap();
+        let src = crate::md::split_sources(&r.text).1.unwrap();
+        assert_eq!((src[0].title.as_str(), src.len()), ("bnm.md", 1));
+        assert!(seen.lock().unwrap().last().unwrap().contains("google_search"));
+    }
+
+    /// Live: Claude, ChatGPT and Gemini 4 look up a fresh fact and give the sources line.
+    /// `cargo test web_cli_live -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn web_cli_live() {
+        let req = Request { text: "Какой сегодня официальный курс евро к молдавскому лею (НБМ)?".into(), ..Default::default() };
+        for p in [Provider::Claude, Provider::Codex, Provider::Agy] {
+            let cfg = Config { provider: p.id().into(), auto_switch: Some(false), ..Default::default() };
+            let t = std::time::Instant::now();
+            match ask(&cfg, &req, &|_| {}, &|| false) {
+                Ok(r) => {
+                    let (body, src) = crate::md::split_sources(&r.text);
+                    println!("{p:?} {:.1}s\n{body}\nsources: {src:?}\n", t.elapsed().as_secs_f32());
+                }
+                Err(e) => println!("{p:?} error: {e}\n"),
+            }
+        }
+    }
+
     #[test]
     fn groq_wait() {
         assert_eq!(retry_after("Rate limit reached ... Please try again in 7.66s. Need more tokens?"), Some(7.66));
@@ -1459,5 +2249,34 @@ mod tests {
         assert_eq!(explain_other("OpenAI", "Incorrect API key provided [401]"), "Неверный или заблокированный API-ключ OpenAI.");
         assert_eq!(explain_other("Mistral", "You need a subscription to access this API. [402]"), "Mistral: на аккаунте нет тарифа или кончились деньги.");
         assert_eq!(fallback_reason("You need a subscription to access this API. [402]"), Fallback::Error);
+    }
+}
+
+#[cfg(all(test, feature = "test-copy"))]
+mod groq_list {
+    /// The models this Groq key may use: `cargo test --features test-copy groq_models_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn groq_models_live() {
+        let mut cfg = crate::config::Config::default();
+        crate::config::import_real_keys(&mut cfg);
+        let key = cfg.groq_key.trim().to_string();
+        assert!(!key.is_empty());
+        let j: serde_json::Value = ureq::get(&format!("{}/models", super::GROQ_ORIGIN)).set("Authorization", &format!("Bearer {key}")).call().unwrap().into_json().unwrap();
+        let mut ids: Vec<String> = j["data"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+        ids.sort();
+        for id in ids {
+            println!("model {id}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod limits {
+    #[test]
+    fn remembers_the_limit() {
+        super::mark_limited("x/test", "Rate limit reached ... Please try again in 7.56s. Need more tokens?");
+        assert!(super::limited("x/test"));
+        assert!(!super::limited("x/other"));
     }
 }

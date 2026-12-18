@@ -1,6 +1,6 @@
 ﻿[package]
 name = "nortex-assist"
-version = "1.5.2"
+version = "1.6.0"
 edition = "2021"
 description = "Hotkey AI assistant overlay (Rust + Slint port)"
 
@@ -23,6 +23,9 @@ sha2 = "0.10"
 dirs = "5"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 winreg = "0.52"
+# speech recognised on the computer (GigaAM)
+# as DLLs next to the exe: linked statically, its C runtime (/MT) clashes with Skia's (/MD)
+sherpa-onnx = { version = "2.0.4", optional = true, default-features = false, features = ["shared"] }
 
 [dependencies.windows]
 version = "0.61"
@@ -31,29 +34,38 @@ features = [
     "Foundation_Collections",
     "Globalization",
     "Graphics_Imaging",
+    "Media_Control",
     "Media_Ocr",
     "Storage_Streams",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_Security_Cryptography",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
     "Win32_System_Memory",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_Ole",
+    "Win32_System_Power",
     "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
 
 [features]
+default = ["local-stt"]
 # A copy for trying a new version: its own data folder next to the exe, the API keys taken
 # (read only) from the installed program's settings, no self-updates.
-test-copy = []
+test-copy = ["local-stt"]
+# Recognition on the computer, no limits: a model folder in <data>\models (see local_stt.rs)
+local-stt = ["dep:sherpa-onnx"]
 # The owner's personal 1.5.1 (with Claude): installed as a separate program next to the public one,
 # own data folder (%APPDATA%\NortexAssistPersonal, filled from the installed program's on the first
 # start), own autostart entry, never updates itself.
@@ -62,6 +74,10 @@ personal = ["test-copy"]
 [build-dependencies]
 slint-build = "1.18"
 winresource = "0.1"
+
+# pictures are packed in a debug build (tests, scenes) nearly as fast as in the release one
+[profile.dev.package.image]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

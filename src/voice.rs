@@ -29,6 +29,8 @@ pub struct Recorder {
     thread: Option<std::thread::JoinHandle<Vec<i16>>>,
     /// recent loudness 0..1, newest last
     pub levels: Arc<Mutex<Vec<f32>>>,
+    /// only for `stream`: the sound that arrived and was not taken yet
+    feed: Option<Arc<Mutex<Vec<i16>>>>,
 }
 
 struct Handle(HWAVEIN);
@@ -36,6 +38,19 @@ unsafe impl Send for Handle {}
 
 impl Recorder {
     pub fn start() -> Result<Recorder, String> {
+        Recorder::open(None)
+    }
+
+    /// An endless recording: the sound is handed out by `take` and not kept.
+    pub fn stream() -> Result<Recorder, String> {
+        Recorder::open(Some(Arc::default()))
+    }
+
+    pub fn take(&self) -> Vec<i16> {
+        self.feed.as_ref().and_then(|f| f.lock().ok().map(|mut v| std::mem::take(&mut *v))).unwrap_or_default()
+    }
+
+    fn open(feed: Option<Arc<Mutex<Vec<i16>>>>) -> Result<Recorder, String> {
         let fmt = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
             nChannels: 1,
@@ -53,10 +68,11 @@ impl Recorder {
         let stop = Arc::new(AtomicBool::new(false));
         let levels = Arc::new(Mutex::new(vec![0.0; BARS]));
         let (s2, l2, handle) = (stop.clone(), levels.clone(), Handle(h));
+        let f2 = feed.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-        let thread = std::thread::spawn(move || record_loop(handle, s2, l2, ready_tx));
+        let thread = std::thread::spawn(move || record_loop(handle, s2, l2, ready_tx, f2));
         match ready_rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(Ok(())) => Ok(Recorder { stop, thread: Some(thread), levels }),
+            Ok(Ok(())) => Ok(Recorder { stop, thread: Some(thread), levels, feed }),
             Ok(Err(e)) => Err(e),
             Err(_) => {
                 stop.store(true, Ordering::SeqCst);
@@ -87,7 +103,7 @@ fn open_error(code: u32) -> String {
     }
 }
 
-fn record_loop(h: Handle, stop: Arc<AtomicBool>, levels: Arc<Mutex<Vec<f32>>>, ready: std::sync::mpsc::Sender<Result<(), String>>) -> Vec<i16> {
+fn record_loop(h: Handle, stop: Arc<AtomicBool>, levels: Arc<Mutex<Vec<f32>>>, ready: std::sync::mpsc::Sender<Result<(), String>>, feed: Option<Arc<Mutex<Vec<i16>>>>) -> Vec<i16> {
     let h = h.0;
     let hdr_size = std::mem::size_of::<WAVEHDR>() as u32;
     let mut bufs: Vec<Vec<i16>> = (0..BUFFERS).map(|_| vec![0i16; BUF_SAMPLES]).collect();
@@ -119,7 +135,17 @@ fn record_loop(h: Handle, stop: Arc<AtomicBool>, levels: Arc<Mutex<Vec<f32>>>, r
             }
             let n = (cur.dwBytesRecorded as usize / 2).min(BUF_SAMPLES);
             let chunk = &bufs[next][..n];
-            out.extend_from_slice(chunk);
+            match &feed {
+                Some(f) => {
+                    if let Ok(mut f) = f.lock() {
+                        f.extend_from_slice(chunk);
+                        // nobody takes it: keep only the last minute
+                        let extra = f.len().saturating_sub(max);
+                        f.drain(..extra);
+                    }
+                }
+                None => out.extend_from_slice(chunk),
+            }
             push_level(&levels, chunk);
             unsafe {
                 let mut again = cur;
@@ -171,6 +197,38 @@ pub fn mic_blocked() -> bool {
         RegKey::predef(HKEY_CURRENT_USER).open_subkey(path).and_then(|k| k.get_value::<String, _>("Value")).map(|v| v.eq_ignore_ascii_case("Deny")).unwrap_or(false)
     };
     deny(base) || deny(&format!(r"{base}\NonPackaged"))
+}
+
+/// Another program is using the microphone right now (a call, a recording): the assistant keeps
+/// quiet then. Windows notes each program's microphone use in the registry.
+pub fn mic_busy_elsewhere() -> bool {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let base = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+    let me = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())).unwrap_or_default();
+    // FILETIME now; an entry "in use" for over 12 hours is a crashed program, not a call
+    let now = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) + 11_644_473_600) * 10_000_000;
+    let recent = 12 * 3600 * 10_000_000u64;
+    let in_use = |k: &RegKey| {
+        let start: u64 = k.get_value("LastUsedTimeStart").unwrap_or(0);
+        let stop: u64 = k.get_value("LastUsedTimeStop").unwrap_or(1);
+        stop == 0 && start > 0 && now.saturating_sub(start) < recent
+    };
+    let Ok(root) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(base) else { return false };
+    let mut busy = false;
+    for name in root.enum_keys().flatten() {
+        let Ok(k) = root.open_subkey(&name) else { continue };
+        if name == "NonPackaged" {
+            for sub in k.enum_keys().flatten() {
+                if !me.is_empty() && sub.to_lowercase().ends_with(&me) {
+                    continue;
+                }
+                busy |= k.open_subkey(&sub).map(|s| in_use(&s)).unwrap_or(false);
+            }
+        } else {
+            busy |= in_use(&k);
+        }
+    }
+    busy
 }
 
 /// The recording as a WAV file in memory.
@@ -232,7 +290,9 @@ pub fn speech_stats(samples: &[i16]) -> (usize, usize, f64, f64) {
 /// Whisper turns such recordings into made-up phrases, so they never reach it.
 pub fn is_silent(samples: &[i16]) -> bool {
     let (_, speech, _, _) = speech_stats(samples);
-    speech < 12 // less than about a quarter of a second of voice
+    // less than about a quarter of a second of voice; with recognition on the computer (free, and
+    // it does not invent words from a sneeze) short words count too: "пуск", "стоп", "да"
+    speech < if crate::local_stt::available() { 5 } else { 12 }
 }
 
 /// Phrases Whisper is known to invent from silence or noise (subtitle credits, "thanks for watching").
@@ -243,6 +303,10 @@ pub fn is_hallucination(text: &str) -> bool {
         return true;
     }
     const PARTS: [&str; 8] = ["субтитр", "subtitles by", "amara org", "dimatorzok", "редактор субтитров", "корректор", "подписывайтесь на канал", "ставьте лайк"];
+    // Gemini marks sounds instead of words: "<noise>", "Hmm."
+    if ["noise", "hmm", "хм", "мм", "м", "э", "а", "inaudible", "silence", "тишина", "шум"].contains(&t.as_str()) {
+        return true;
+    }
     const WHOLE: [&str; 14] = [
         "продолжение следует", "спасибо за просмотр", "спасибо за внимание", "благодарю за внимание", "до новых встреч",
         "thank you for watching", "thanks for watching", "thank you", "you", "bye", "music", "музыка", "мы вернемся", "до свидания",
@@ -265,14 +329,46 @@ pub fn transcribe(cfg: &Config, samples: &[i16]) -> Result<String, String> {
     let groq_key = cfg.groq_key.trim();
     let gemini_key = cfg.gemini_key.trim();
     let mut last_err = String::new();
+    // on the computer first, when a model is installed: no internet, no limits
+    let t0 = std::time::Instant::now();
+    match crate::local_stt::transcribe(samples) {
+        Some(Ok(t)) => {
+            crate::llm::note_stt("на компьютере");
+            crate::logging::trace(&format!("распознано НА КОМПЬЮТЕРЕ ({}) за {} мс ({:.1} с звука): «{t}»", crate::local_stt::name(), t0.elapsed().as_millis(), samples.len() as f32 / 16000.0));
+            return Ok(if is_hallucination(&t) { String::new() } else { t });
+        }
+        Some(Err(e)) => crate::logging::trace(&format!("локальная модель не смогла: {e}")),
+        None => {}
+    }
     if !groq_key.is_empty() {
-        match whisper_groq(groq_key, &audio) {
-            Ok(t) => return Ok(t),
-            Err(e) => last_err = e,
+        // Groq's limits are per model: when turbo has used its own up, the full model has its own
+        for model in ["whisper-large-v3-turbo", "whisper-large-v3"] {
+            let t0 = std::time::Instant::now();
+            match whisper_groq(groq_key, &audio, model) {
+                Ok(t) => {
+                    crate::llm::note_stt("Whisper");
+                    crate::logging::trace(&format!("распознано {model} за {} мс ({:.1} с звука): «{t}»", t0.elapsed().as_millis(), samples.len() as f32 / 16000.0));
+                    return Ok(t);
+                }
+                Err(e) => {
+                    crate::logging::trace(&format!("{model} не смог за {} мс: {e}", t0.elapsed().as_millis()));
+                    let limit = e.to_lowercase().contains("лимит") || e.to_lowercase().contains("limit");
+                    last_err = e;
+                    if !limit {
+                        break;
+                    }
+                }
+            }
         }
     }
     if !gemini_key.is_empty() {
-        return gemini_transcribe(cfg, gemini_key, &audio);
+        let t0 = std::time::Instant::now();
+        let r = gemini_transcribe(cfg, gemini_key, &audio);
+        crate::logging::trace(&format!("распознано Gemini за {} мс: {r:?}", t0.elapsed().as_millis()));
+        if r.is_ok() {
+            crate::llm::note_stt("распознал Gemini");
+        }
+        return r;
     }
     if last_err.is_empty() {
         return Err(crate::i18n::tr("Для голоса нужен ключ Groq или Gemini. Добавь его в настройках."));
@@ -280,13 +376,13 @@ pub fn transcribe(cfg: &Config, samples: &[i16]) -> Result<String, String> {
     Err(last_err)
 }
 
-fn whisper_groq(key: &str, audio: &[u8]) -> Result<String, String> {
+fn whisper_groq(key: &str, audio: &[u8], model: &str) -> Result<String, String> {
     let boundary = format!("----nortex{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let mut body: Vec<u8> = Vec::with_capacity(audio.len() + 600);
     let field = |body: &mut Vec<u8>, name: &str, value: &str| {
         body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
     };
-    field(&mut body, "model", "whisper-large-v3-turbo");
+    field(&mut body, "model", model);
     // verbose_json: every piece comes with how sure Whisper is that it heard speech at all
     field(&mut body, "response_format", "verbose_json");
     field(&mut body, "temperature", "0");
@@ -294,12 +390,25 @@ fn whisper_groq(key: &str, audio: &[u8]) -> Result<String, String> {
     body.extend_from_slice(audio);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     let url = format!("{}/audio/transcriptions", origin("NORTEX_GROQ_ORIGIN", "https://api.groq.com/openai/v1"));
-    let resp = ureq::post(&url)
-        .set("authorization", &format!("Bearer {key}"))
-        .set("content-type", &format!("multipart/form-data; boundary={boundary}"))
-        .timeout(Duration::from_secs(40))
-        .send_bytes(&body)
-        .map_err(|e| crate::llm::explain_error(true, &transport_message(e)))?;
+    // the kept connection (opened by llm::warm_up while the user spoke): no handshake now
+    let send = || {
+        crate::llm::http()
+            .post(&url)
+            .set("authorization", &format!("Bearer {key}"))
+            .set("content-type", &format!("multipart/form-data; boundary={boundary}"))
+            .timeout(Duration::from_secs(40))
+            .send_bytes(&body)
+    };
+    let resp = match send() {
+        Err(e) if crate::llm::stale_connection(&e) => send(),
+        r => r,
+    }
+    .map_err(|e| {
+        let raw = transport_message(e);
+        // which limit it was (per minute, hour, day): the service's own words, test copy only
+        crate::logging::trace(&format!("  Groq ответил: {raw}"));
+        crate::llm::explain_error(true, &raw)
+    })?;
     let j: Value = resp.into_json().map_err(|e| e.to_string())?;
     Ok(clean_transcript(&j))
 }

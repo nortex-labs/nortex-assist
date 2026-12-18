@@ -31,6 +31,7 @@ pub const NEXT_MARK: &str = "<<<NEXT>>>";
 /// The answer without the suggestions line, and the suggestions (at most three, short).
 /// While the answer streams in, a half-written marker ("<<<NE") is hidden too.
 pub fn split_next(text: &str) -> (String, Vec<String>) {
+    let text = &split_sources(text).0;
     if let Some(i) = text.find(NEXT_MARK) {
         let next = text[i + NEXT_MARK.len()..]
             .lines()
@@ -45,12 +46,107 @@ pub fn split_next(text: &str) -> (String, Vec<String>) {
     }
     // a marker that is still arriving: "<", "<<<", "<<<NEX"
     let t = text.trim_end();
-    for k in (1..NEXT_MARK.len()).rev() {
-        if t.ends_with(&NEXT_MARK[..k]) {
-            return (t[..t.len() - k].trim_end().to_string(), Vec::new());
+    for mark in [NEXT_MARK, SOURCES_MARK, SEARCH_MARK] {
+        for k in (1..mark.len()).rev() {
+            if t.ends_with(&mark[..k]) {
+                return (t[..t.len() - k].trim_end().to_string(), Vec::new());
+            }
         }
     }
     (text.to_string(), Vec::new())
+}
+
+/// Since 1.5.3 an answer that used the web ends with "<<<SOURCES>>> [title](url) | [title](url)":
+/// the sources are shown under the answer, never as text. The line may be empty (it searched,
+/// but no page address is known).
+pub const SOURCES_MARK: &str = "<<<SOURCES>>>";
+/// Groq's answer "I need the web": "<<<SEARCH>>> the question to look up".
+pub const SEARCH_MARK: &str = "<<<SEARCH>>>";
+
+/// A page the answer was taken from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    pub title: String,
+    pub url: String,
+}
+
+impl Source {
+    /// "bnm.md" from "https://www.bnm.md/ru/…".
+    pub fn site(&self) -> String {
+        let rest = self.url.split("://").nth(1).unwrap_or(&self.url);
+        let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        let host = host.trim_start_matches("www.");
+        // Google's search redirect: its title is the real site
+        if host.starts_with("vertexaisearch.") && !self.title.is_empty() {
+            return self.title.clone();
+        }
+        host.to_string()
+    }
+}
+
+/// Lines that hold only links ("Источник: [НБМ](https://…)"): the model's own list of sources,
+/// which the window shows under the answer anyway.
+pub fn drop_link_lines(text: &str) -> String {
+    let link = regex::Regex::new(r"\[[^\]\n]*\]\(https?://[^\s)]+\)|https?://\S+").unwrap();
+    let label = regex::Regex::new(r"(?i)^(источники?|sources?|по данным)\s*:?$").unwrap();
+    text.lines()
+        .filter(|l| {
+            if !link.is_match(l) {
+                return true;
+            }
+            let rest = link.replace_all(l, "");
+            let rest = rest.trim_matches(|c: char| c.is_whitespace() || "-*•·,;|()[].".contains(c));
+            !(rest.is_empty() || label.is_match(rest))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The text without the sources line, and the sources (None: the web was not used).
+pub fn split_sources(text: &str) -> (String, Option<Vec<Source>>) {
+    let Some(i) = text.find(SOURCES_MARK) else { return (text.to_string(), None) };
+    let rest = &text[i + SOURCES_MARK.len()..];
+    let (line, after) = match rest.find('\n') {
+        Some(j) => (&rest[..j], &rest[j..]),
+        None => (rest, ""),
+    };
+    let body = format!("{}{}", text[..i].trim_end(), after);
+    (body.trim_end().to_string(), Some(links(line)))
+}
+
+/// Markdown links "[title](url)" and bare "https://…" addresses of a piece of text, without repeats.
+pub fn links(s: &str) -> Vec<Source> {
+    let re = regex::Regex::new(r"\[([^\]\n]*)\]\((https?://[^\s)]+)\)|(https?://[^\s)\]|>»”]+)").unwrap();
+    let mut out: Vec<Source> = Vec::new();
+    for c in re.captures_iter(s) {
+        let (title, url) = match (c.get(2), c.get(3)) {
+            (Some(u), _) => (c.get(1).map(|t| t.as_str().trim()).unwrap_or(""), u.as_str()),
+            (_, Some(u)) => ("", u.as_str().trim_end_matches(['.', ',', ';', ':'])),
+            _ => continue,
+        };
+        add_source(&mut out, title, url);
+    }
+    out
+}
+
+/// Adds a page unless it is already there (a title found later fills an empty one).
+pub fn add_source(list: &mut Vec<Source>, title: &str, url: &str) {
+    let url = url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return;
+    }
+    let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ").replace(['|', '[', ']'], " ").trim().to_string();
+    match list.iter_mut().find(|s| s.url == url) {
+        Some(s) if s.title.is_empty() => s.title = title,
+        Some(_) => {}
+        None => list.push(Source { title, url: url.to_string() }),
+    }
+}
+
+/// The line that keeps the sources inside the saved answer (history, dialog).
+pub fn sources_line(list: &[Source]) -> String {
+    let items: Vec<String> = list.iter().map(|s| format!("[{}]({})", if s.title.is_empty() { s.site() } else { s.title.clone() }, s.url)).collect();
+    format!("{SOURCES_MARK} {}", items.join(" | ")).trim_end().to_string()
 }
 
 /// The answer without the old "more" marker (answers from the history of earlier versions)
@@ -505,6 +601,30 @@ mod tests {
         assert_eq!(split_next("Ответ\n<").0, "Ответ");
         assert_eq!(split_next("x > 1").0, "x > 1");
         assert_eq!(plain("A\n<<<NEXT>>> b | c"), "A");
+    }
+
+    #[test]
+    fn sources_line_is_hidden() {
+        let t = "Курс 20,19 лея.\n<<<SOURCES>>> [НБМ](https://bnm.md/ru/x) | https://www.meteo.md/a.\n<<<NEXT>>> Курс доллара | Вчера";
+        let (body, src) = split_sources(t);
+        assert_eq!(body, "Курс 20,19 лея.\n<<<NEXT>>> Курс доллара | Вчера");
+        let src = src.unwrap();
+        assert_eq!(src.len(), 2);
+        assert_eq!(src[0], Source { title: "НБМ".into(), url: "https://bnm.md/ru/x".into() });
+        assert_eq!(src[1].url, "https://www.meteo.md/a");
+        assert_eq!(src[1].site(), "meteo.md");
+        assert_eq!(split_next(t), ("Курс 20,19 лея.".to_string(), vec!["Курс доллара".to_string(), "Вчера".to_string()]));
+        assert_eq!(plain(t), "Курс 20,19 лея.");
+        assert_eq!(split_sources("Ответ\n<<<SOURCES>>>"), ("Ответ".to_string(), Some(vec![])));
+        assert_eq!(split_sources("Ответ").1, None);
+        // half-written while streaming
+        assert_eq!(split_next("Ответ\n<<<SOUR").0, "Ответ");
+        assert_eq!(split_next("Ответ\n<<<SEA").0, "Ответ");
+        assert_eq!(drop_link_lines("Курс 20 лея.\n[НБМ](https://bnm.md/x)\nИсточники: https://a.md, https://b.md\nСм. [сайт](https://c.md) тут."), "Курс 20 лея.\nСм. [сайт](https://c.md) тут.");
+        let g = Source { title: "bnm.md".into(), url: "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AB".into() };
+        assert_eq!(g.site(), "bnm.md");
+        let line = sources_line(&src);
+        assert_eq!(split_sources(&format!("x\n{line}")).1.unwrap(), vec![src[0].clone(), Source { title: "meteo.md".into(), url: src[1].url.clone() }]);
     }
 
     #[test]

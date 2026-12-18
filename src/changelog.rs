@@ -12,6 +12,8 @@ pub struct Item {
     pub tag: Tag,
     pub ru: &'static str,
     pub en: &'static str,
+    /// where "Попробовать" leads: "chat", "history", "set:<a setting>"; "" — no button
+    pub go: &'static str,
 }
 
 pub struct Version {
@@ -22,16 +24,38 @@ pub struct Version {
 }
 
 const fn n(ru: &'static str, en: &'static str) -> Item {
-    Item { tag: Tag::New, ru, en }
+    Item { tag: Tag::New, ru, en, go: "" }
+}
+/// New, with a "Попробовать" button.
+const fn t(ru: &'static str, en: &'static str, go: &'static str) -> Item {
+    Item { tag: Tag::New, ru, en, go }
 }
 const fn b(ru: &'static str, en: &'static str) -> Item {
-    Item { tag: Tag::Better, ru, en }
+    Item { tag: Tag::Better, ru, en, go: "" }
 }
 const fn f(ru: &'static str, en: &'static str) -> Item {
-    Item { tag: Tag::Fixed, ru, en }
+    Item { tag: Tag::Fixed, ru, en, go: "" }
 }
 
 pub const VERSIONS: &[Version] = &[
+    Version {
+        version: "1.6.0",
+        date: (18, 12),
+        items: &[
+            n("Новый вид окна: разговор сообщениями, как в мессенджере. Сначала сам ответ, остальное — под «Подробнее».", "A new look of the window: the talk is shown as messages, like in a messenger. The answer itself first, the rest under More."),
+            t("Голосовой помощник: держи правый Shift и скажи «открой ютуб», «сделай тише», «найди погоду» — он сделает. Сначала выключен, включается в настройках.", "A voice helper: hold the right Shift and say what to do: open a site, turn the sound down, find the weather. Off at first; switch it on in the settings.", "set:helper"),
+            t("Распознавание речи прямо на компьютере: быстрее и без интернета. По желанию, скачивается из настроек помощника.", "Speech recognition right on your computer: faster and without the internet. Optional, downloaded from the helper's settings.", "set:helper"),
+            t("Маскот: паук, огонёк, ёжик, робот, летучая мышь, совёнок или кот. Сидит в чате и слушает у курсора, когда говоришь.", "A mascot: a spider, a wisp, a hedgehog, a robot, a bat, an owlet or a cat. It sits in the chat and listens by the pointer while you speak.", "set:mascot"),
+            t("«Поверх окон» почти незаметно: только текст ответа, без фона и рамки, мышь проходит насквозь. Исчезает сам через 20 секунд.", "Over windows is barely noticeable now: only the words of the answer, no background or frame, the mouse goes through. It leaves by itself after 20 seconds.", "set:overlay"),
+            t("История: слева список с поиском, справа весь ответ. Любой разговор можно продолжить.", "The history: a list with a search on the left, the whole answer on the right. Any chat can be continued.", "history"),
+            n("Пустое окно предлагает продолжить три последних разговора.", "The empty window offers to continue the last three chats."),
+            n("Ответ с проверкой в интернете и ссылками на источники: значок лупы в поле ввода.", "An answer checked on the web, with links to the sources: the magnifier in the input field."),
+            b("Настройки по разделам, как в Windows. Не знаешь, где что, — напиши своими словами в строке «Спроси меня».", "The settings are in sections, like in Windows. Not sure where something is? Type it in your own words in the Ask me line."),
+            b("Нейросеть выбирается прямо в шапке окна.", "The AI is chosen right in the header of the window."),
+            b("Палец вниз под ответом — сразу другой вариант.", "Thumbs down under an answer gives another one at once."),
+            b("Esc закрывает по одному: запись, ответ поверх окон, настройки, окно.", "Esc closes one thing at a time: the recording, the answer over windows, the settings, the window."),
+        ],
+    },
     Version {
         version: "1.5.2",
         date: (6, 12),

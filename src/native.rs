@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::time::Duration;
 use windows::core::w;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, MonitorFromPoint,
@@ -85,15 +85,35 @@ pub fn is_terminal(class: &str, exe: &str) -> bool {
     CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c)) || EXES.iter().any(|e| exe.eq_ignore_ascii_case(e))
 }
 
-fn window_class(h: isize) -> String {
+pub fn window_class(h: isize) -> String {
     use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
     let mut buf = [0u16; 256];
     let n = unsafe { GetClassNameW(hwnd(h), &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
+/// A game on the whole screen (or another full-screen program that is not a browser or a video
+/// player): its file name. Windows itself says "a full-screen program runs"; video in a browser
+/// on the whole screen does not count — "пауза" must still work there.
+pub fn fullscreen_game() -> Option<String> {
+    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
+    let state = unsafe { SHQueryUserNotificationState() }.ok()?;
+    if state != QUNS_BUSY && state != QUNS_RUNNING_D3D_FULL_SCREEN && state != QUNS_PRESENTATION_MODE {
+        return None;
+    }
+    let exe = process_name(foreground()).to_lowercase();
+    // full screen, but work or watching, not a game: the voice keeps listening there
+    const NOT_GAMES: [&str; 40] = [
+        "msedge", "chrome", "firefox", "opera", "brave", "browser", "vivaldi", "yandex", "vlc", "mpc-hc", "mpc-be", "potplayer", "wmplayer", "video.ui",
+        "microsoft.media.player", "mediaplayer", "obs64", "powerpnt", "nortex", "explorer", "applicationframehost", "telegram", "code", "cursor", "devenv",
+        "unity", "rider", "pycharm", "idea64", "discord", "spotify", "zoom", "teams", "slack", "winword", "excel", "acrobat", "sumatrapdf", "notepad",
+        "windowsterminal",
+    ];
+    (!exe.is_empty() && !NOT_GAMES.iter().any(|n| exe.contains(n))).then_some(exe)
+}
+
 /// File name of the program that owns the window, e.g. "code.exe".
-fn process_name(h: isize) -> String {
+pub fn process_name(h: isize) -> String {
     use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe {
         let mut pid = 0u32;
@@ -214,6 +234,29 @@ pub fn suppress_alt_menu() {
     key(VK_UNASSIGNED, true);
 }
 
+/// A started program (Claude Code) ends together with this one, even when this one crashes or is
+/// killed: it is put into a job that Windows closes with our process.
+pub fn die_with_us(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    static JOB: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
+        let Ok(job) = CreateJobObjectW(None, None) else { return 0 };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let _ = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of_val(&info) as u32);
+        job.0 as isize // kept open for the whole run: closing it would end the programs in it
+    });
+    if job != 0 {
+        unsafe {
+            let _ = AssignProcessToJobObject(HANDLE(job as _), HANDLE(child.as_raw_handle() as _));
+        }
+    }
+}
+
 pub fn foreground() -> isize {
     unsafe { GetForegroundWindow().0 as isize }
 }
@@ -245,6 +288,17 @@ pub fn cursor_pos() -> (i32, i32) {
 }
 
 /// Window rectangle (x, y, w, h) in physical pixels.
+/// A window's top left corner kept on the screens (all monitors together), at least half of it seen.
+pub fn clamp_to_screen(x: i32, y: i32, w: u32, h: u32) -> (i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+    let (vx, vy, vw, vh) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
+    if vw <= 0 || vh <= 0 {
+        return (x, y);
+    }
+    let (hw, hh) = (w as i32 / 2, h as i32 / 2);
+    (x.clamp(vx - hw, (vx + vw - hw).max(vx - hw)), y.clamp(vy, (vy + vh - hh).max(vy)))
+}
+
 pub fn window_rect(h: isize) -> Option<(i32, i32, u32, u32)> {
     let mut r = RECT::default();
     unsafe { GetWindowRect(hwnd(h), &mut r).ok()? };
@@ -276,6 +330,20 @@ pub fn work_area(h: Option<isize>) -> (i32, i32, i32, i32) {
 }
 
 /// Work area (x, y, w, h) of the monitor that contains the point (or the nearest one).
+/// The whole screen (with the taskbar) at a point.
+pub fn monitor_at(x: i32, y: i32) -> (i32, i32, i32, i32) {
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            let r = mi.rcMonitor;
+            (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        } else {
+            work_area(None)
+        }
+    }
+}
+
 pub fn work_area_at(x: i32, y: i32) -> (i32, i32, i32, i32) {
     unsafe {
         let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
@@ -314,6 +382,33 @@ pub fn set_window_alpha(h: isize, alpha: f32) {
         }
         let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
         let _ = SetLayeredWindowAttributes(hwnd(h), COLORREF(0), a, LWA_ALPHA);
+    }
+}
+
+/// A window that the mouse goes through and that never takes the focus or shows in the taskbar
+/// (the drawings over the screen). Applied after each show: the toolkit rewrites the style.
+pub fn set_click_through(h: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT;
+    unsafe {
+        let cur = GetWindowLongPtrW(hwnd(h), GWL_EXSTYLE) as u32;
+        let next = cur | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0;
+        if next != cur {
+            SetWindowLongPtrW(hwnd(h), GWL_EXSTYLE, next as isize);
+        }
+    }
+}
+
+/// Debug: the window's extended style, and whether the window found under its middle is itself.
+#[cfg(debug_assertions)]
+pub fn debug_hit(h: isize) -> (u32, String) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+    unsafe {
+        let s = GetWindowLongPtrW(hwnd(h), GWL_EXSTYLE) as u32;
+        let mut r = RECT::default();
+        let _ = GetWindowRect(hwnd(h), &mut r);
+        let w = GetAncestor(WindowFromPoint(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }), GA_ROOT);
+        let who = if w.0 as isize == h { "the drawing itself (clicks blocked)".to_string() } else { format!("another window «{}»", crate::wintext::title(w.0 as isize)) };
+        (s, format!("{who}, rect {},{} {}x{}", r.left, r.top, r.right - r.left, r.bottom - r.top))
     }
 }
 
@@ -378,6 +473,45 @@ pub fn capture_cursor_monitor_rect() -> Option<(i32, i32, u32, u32, Vec<u8>)> {
             px[3] = 255;
         }
         Some((r.left, r.top, w as u32, h as u32, pixels))
+    }
+}
+
+/// Is the screen dark there? A few rows of pixels are enough to tell.
+pub fn screen_is_dark(x: i32, y: i32, w: i32, h: i32) -> Option<bool> {
+    use windows::Win32::Graphics::Gdi::{SetStretchBltMode, StretchBlt, HALFTONE};
+    const N: i32 = 16;
+    unsafe {
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, N, N);
+        let old = SelectObject(mem, bmp.into());
+        SetStretchBltMode(mem, HALFTONE);
+        let ok = StretchBlt(mem, 0, 0, N, N, Some(screen), x, y, w.max(1), h.max(1), SRCCOPY).as_bool();
+        let mut px = [0u8; (N * N * 4) as usize];
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: N,
+                biHeight: -N,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let lines = if ok { GetDIBits(mem, bmp, 0, N as u32, Some(px.as_mut_ptr() as *mut c_void), &mut info, DIB_RGB_COLORS) } else { 0 };
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        if lines == 0 {
+            return None;
+        }
+        // the middle value: our own letters over the page do not change it
+        let mut lum: Vec<u32> = px.chunks_exact(4).map(|p| (p[0] as u32 * 11 + p[1] as u32 * 59 + p[2] as u32 * 30) / 100).collect();
+        lum.sort_unstable();
+        Some(lum[lum.len() / 2] < 128)
     }
 }
 
@@ -596,3 +730,31 @@ mod tests {
 pub fn numpad_down(d: u32) -> bool {
     d <= 9 && unsafe { GetAsyncKeyState(0x60 + d as i32) } < 0
 }
+
+#[cfg(test)]
+mod game_live {
+    /// A full-screen window is noticed; a browser on the whole screen is not a game.
+    /// `cargo test fullscreen_live -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn fullscreen_live() {
+        use windows::Win32::UI::Shell::SHQueryUserNotificationState;
+        println!("now: {:?}, game {:?}", unsafe { SHQueryUserNotificationState() }, super::fullscreen_game());
+        crate::study::close_test_edge();
+        let dir = std::env::temp_dir().join("nortex-quiz-edge-chrome");
+        let chrome = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join(r"Google\Chrome\Application\chrome.exe");
+        let mut child = std::process::Command::new(chrome)
+            .args(["--disable-sync", "--no-first-run", "--no-default-browser-check", "--kiosk", "about:blank"])
+            .arg(format!("--user-data-dir={}", dir.display()))
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let state = unsafe { SHQueryUserNotificationState() };
+        let game = super::fullscreen_game();
+        println!("chrome on the whole screen: {state:?}, game {game:?}");
+        let _ = child.kill();
+        crate::study::close_test_edge();
+        assert!(game.is_none());
+    }
+}
+
