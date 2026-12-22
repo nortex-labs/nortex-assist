@@ -15,6 +15,8 @@
   <img src="https://img.shields.io/badge/платформа-Windows%2010%20%7C%2011-0078D6" alt="Windows 10 и 11">
 </p>
 
+<p align="center"><b>Сайт:</b> <a href="https://nortex-labs.github.io/assist/">nortex-labs.github.io/assist</a></p>
+
 <p align="center">
   <b>Русский</b> · <a href="README.en.md">English</a>
 </p>
