@@ -1,7 +1,7 @@
 import { ScrollView, ListView, TextEdit, Palette } from "std-widgets.slint";
 import { ThumbItem, HistItem, BlockItem, FileItem, FeedItem, HintRow, MemItem, KeyRow, NewsVersion, ModelRow, Theme, Tip, TipArea, Panel, Logo, Mascot, Chip, BarItem, Notice, IconButton, KeyCombo, Button, LinkText, Toggle, Segmented, Field, KeyCapture, OpacitySlider, Stepper, AccentPicker, LangToggle, SourcesRow, SourceLink, AnswerBlock, Thinking, Wave, RecDot, ModelChip, Select, Guide, SettingRow, SettingBox, FoldBox, NavItem, ProviderCard, NewsTag, ColorDot } from "common.slint";
 export { ThumbItem, HistItem, BlockItem, FileItem, SourceItem, FeedItem, HintRow, MemItem, KeyRow, NewsItem, NewsVersion, ModelRow, Theme, Tip, Guide } from "common.slint";
-export { VoicePill, InkShape, InkText, InkClose, InkOverlay, TaskCard, LabelPos, LabelsOverlay, EarDot, WakeSetup, SnipWindow } from "windows.slint";
+export { VoicePill, InkShape, InkText, InkClose, InkClear, InkOverlay, TaskCard, LabelPos, LabelsOverlay, EarDot, WakeSetup, SnipWindow } from "windows.slint";
 
 export component MainWindow inherits Window {
     no-frame: true;
@@ -140,6 +140,7 @@ export component MainWindow inherits Window {
     in-out property <bool> voice-name;
     in property <string> wake-name: "Минти";
     in property <bool> wake-recorded;
+    in property <bool> wake-ready;
     in-out property <int> voice-follow-index: 3;
     in property <[int]> voice-follow-steps: [0, 10, 20, 30, 60, 120, 180, 300];
     in property <[string]> voice-key-names;
@@ -164,6 +165,7 @@ export component MainWindow inherits Window {
     callback memory-clear();
     in property <[string]> helper-examples: [
         @tr("«открой ютуб и прокрути вниз», «включи музыку», «громкость 30»"),
+        @tr("«найди похожую песню», «ютуб на весь экран», «листай ниже», «закрой остальные вкладки»"),
         @tr("«где тут настройки?» — обведу кнопку, «нажми туда» — нажму"),
         @tr("«реши весь тест» или F9 — отмечу ответы и нажму «Далее»"),
         @tr("«нарисуй стрелку на кнопку», «убери рисунок» или ✕ у рисунка"),
@@ -1286,7 +1288,7 @@ export component MainWindow inherits Window {
                                             name: "byName";
                                             icon: @image-url("icons/l-sparkles.svg");
                                             label: @tr("По имени");
-                                            sub: root.wake-recorded ? "«" + root.wake-name + "»" : @tr("нужно записать имя");
+                                            sub: root.wake-ready ? "«" + root.wake-name + "»" : @tr("нужно записать имя");
                                             tip: @tr("Включи, и я буду ждать, пока ты скажешь моё имя. Сначала запиши его голосом.");
                                             HorizontalLayout {
                                                 spacing: 8px;

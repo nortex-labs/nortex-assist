@@ -50,6 +50,32 @@ impl Recorder {
         self.feed.as_ref().and_then(|f| f.lock().ok().map(|mut v| std::mem::take(&mut *v))).unwrap_or_default()
     }
 
+    /// The checks speak from files: the real microphone is never opened.
+    #[cfg(feature = "lab")]
+    fn open(feed: Option<Arc<Mutex<Vec<i16>>>>) -> Result<Recorder, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let levels = Arc::new(Mutex::new(vec![0.0; BARS]));
+        let (s2, l2, f2) = (stop.clone(), levels.clone(), feed.clone());
+        let thread = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut next = std::time::Instant::now();
+            while !s2.load(Ordering::SeqCst) {
+                next += Duration::from_millis(50);
+                std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
+                let piece = crate::lab::mic_piece(BUF_SAMPLES);
+                let piece = crate::echo::clean_pair(&piece, &crate::lab::ref_piece(BUF_SAMPLES));
+                push_level(&l2, &piece);
+                match &f2 {
+                    Some(f) => f.lock().unwrap().extend_from_slice(&piece),
+                    None => out.extend_from_slice(&piece),
+                }
+            }
+            out
+        });
+        Ok(Recorder { stop, thread: Some(thread), levels, feed })
+    }
+
+    #[cfg(not(feature = "lab"))]
     fn open(feed: Option<Arc<Mutex<Vec<i16>>>>) -> Result<Recorder, String> {
         let fmt = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -125,28 +151,36 @@ fn record_loop(h: Handle, stop: Arc<AtomicBool>, levels: Arc<Mutex<Vec<f32>>>, r
     let mut out: Vec<i16> = Vec::with_capacity((RATE as usize) * 10);
     let max = (RATE as u64 * MAX_SECONDS) as usize;
     let mut next = 0usize;
+    // the sound of the speakers (a video, music) is taken out of what the microphone hears
+    let mut clean = crate::echo::Cleaner::new();
+    let hand = |chunk: Vec<i16>, out: &mut Vec<i16>| {
+        if chunk.is_empty() {
+            return;
+        }
+        push_level(&levels, &chunk);
+        match &feed {
+            Some(f) => {
+                if let Ok(mut f) = f.lock() {
+                    f.extend(chunk);
+                    // nobody takes it: keep only the last minute
+                    let extra = f.len().saturating_sub(max);
+                    f.drain(..extra);
+                }
+            }
+            None => out.extend(chunk),
+        }
+    };
     if started == 0 {
         while !stop.load(Ordering::SeqCst) && out.len() < max {
             let p: *mut WAVEHDR = &mut *hdrs[next];
             let cur = unsafe { std::ptr::read_volatile(p) };
             if cur.dwFlags & WHDR_DONE == 0 {
                 std::thread::sleep(Duration::from_millis(10));
+                hand(clean.feed(&[]), &mut out);
                 continue;
             }
             let n = (cur.dwBytesRecorded as usize / 2).min(BUF_SAMPLES);
-            let chunk = &bufs[next][..n];
-            match &feed {
-                Some(f) => {
-                    if let Ok(mut f) = f.lock() {
-                        f.extend_from_slice(chunk);
-                        // nobody takes it: keep only the last minute
-                        let extra = f.len().saturating_sub(max);
-                        f.drain(..extra);
-                    }
-                }
-                None => out.extend_from_slice(chunk),
-            }
-            push_level(&levels, chunk);
+            hand(clean.feed(&bufs[next][..n]), &mut out);
             unsafe {
                 let mut again = cur;
                 again.dwFlags &= !WHDR_DONE;
@@ -166,12 +200,13 @@ fn record_loop(h: Handle, stop: Arc<AtomicBool>, levels: Arc<Mutex<Vec<f32>>>, r
             let cur = std::ptr::read_volatile(p);
             if cur.dwFlags & WHDR_DONE != 0 && cur.dwBytesRecorded > 0 && out.len() < max {
                 let n = (cur.dwBytesRecorded as usize / 2).min(BUF_SAMPLES);
-                out.extend_from_slice(&bufs[k][..n]);
+                hand(clean.feed(&bufs[k][..n]), &mut out);
             }
             waveInUnprepareHeader(h, p, hdr_size);
         }
         waveInClose(h);
     }
+    hand(clean.rest(), &mut out);
     out
 }
 
@@ -191,6 +226,9 @@ fn push_level(levels: &Mutex<Vec<f32>>, chunk: &[i16]) {
 
 /// Microphone access switched off in Windows (Settings → Privacy → Microphone)?
 pub fn mic_blocked() -> bool {
+    if cfg!(feature = "lab") {
+        return false;
+    }
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
     let base = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
     let deny = |path: &str| {
@@ -202,6 +240,9 @@ pub fn mic_blocked() -> bool {
 /// Another program is using the microphone right now (a call, a recording): the assistant keeps
 /// quiet then. Windows notes each program's microphone use in the registry.
 pub fn mic_busy_elsewhere() -> bool {
+    if cfg!(feature = "lab") {
+        return false;
+    }
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
     let base = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
     let me = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())).unwrap_or_default();
@@ -288,6 +329,20 @@ pub fn speech_stats(samples: &[i16]) -> (usize, usize, f64, f64) {
 
 /// True when there is no speech worth sending: silence, room noise, a click or a cough.
 /// Whisper turns such recordings into made-up phrases, so they never reach it.
+/// The same sound played `k` times as fast (0.92: a little slower and lower).
+pub fn slower(sound: &[i16], k: f32) -> Vec<i16> {
+    let n = (sound.len() as f32 / k) as usize;
+    (0..n)
+        .map(|i| {
+            let at = i as f32 * k;
+            let (j, f) = (at as usize, at.fract());
+            let a = sound.get(j).copied().unwrap_or(0) as f32;
+            let b = sound.get(j + 1).copied().unwrap_or(0) as f32;
+            (a + (b - a) * f) as i16
+        })
+        .collect()
+}
+
 pub fn is_silent(samples: &[i16]) -> bool {
     let (_, speech, _, _) = speech_stats(samples);
     // less than about a quarter of a second of voice; with recognition on the computer (free, and
@@ -325,6 +380,8 @@ fn origin(env_name: &str, default: &str) -> String {
 
 /// Speech to text: Whisper on Groq when there is a Groq key (fast and free), otherwise Gemini.
 pub fn transcribe(cfg: &Config, samples: &[i16]) -> Result<String, String> {
+    #[cfg(feature = "lab")]
+    std::thread::sleep(Duration::from_millis(crate::lab::SLOW.load(Ordering::SeqCst)));
     let audio = wav(samples);
     let groq_key = cfg.groq_key.trim();
     let gemini_key = cfg.gemini_key.trim();

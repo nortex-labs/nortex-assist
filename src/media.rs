@@ -36,6 +36,11 @@ pub struct Now {
 }
 
 impl Now {
+    /// What to look the song up by: "SOURCE MUSIC red flag".
+    pub fn query(&self) -> String {
+        if self.artist.is_empty() || self.title.contains(&self.artist) { self.title.clone() } else { format!("{} {}", self.artist, self.title) }
+    }
+
     /// "Bato — Miura · 1:05 из 3:12 · Edge"
     pub fn say(&self) -> String {
         let mut s = match (self.artist.trim(), self.title.trim()) {
@@ -64,6 +69,10 @@ fn clock(secs: u32) -> String {
 /// "MSEdge" → "Edge", "Spotify.exe" → "Spotify", "Chrome" → "Chrome".
 fn app_name(id: &str) -> String {
     let l = id.to_lowercase();
+    // Firefox tells Windows only a number made of its folder
+    if l == "308046b0af4a39cb" {
+        return "Firefox".into();
+    }
     for (k, v) in [("msedge", "Edge"), ("chrome", "Chrome"), ("firefox", "Firefox"), ("opera", "Opera"), ("yandex", "Яндекс Браузер"), ("spotify", "Spotify"), ("brave", "Brave")] {
         if l.contains(k) {
             return v.into();
@@ -81,8 +90,16 @@ fn off<T: Send + 'static>(f: impl FnOnce() -> windows::core::Result<T> + Send + 
     rx.recv_timeout(Duration::from_secs(2)).ok()?.ok()
 }
 
+/// The player that sounds now; when none does, the one Windows calls current (a paused video stays
+/// "current" for a while after a song started elsewhere).
 fn session() -> windows::core::Result<Session> {
-    Manager::RequestAsync()?.get()?.GetCurrentSession()
+    let m = Manager::RequestAsync()?.get()?;
+    let current = m.GetCurrentSession();
+    let plays = |s: &Session| s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|p| p == Status::Playing);
+    if current.as_ref().is_ok_and(plays) {
+        return current;
+    }
+    m.GetSessions()?.into_iter().find(plays).map_or(current, Ok)
 }
 
 /// Where it is now, in 100 ns: browsers tell the place only when it changes (play, pause, seek),
@@ -121,9 +138,32 @@ pub fn now() -> Option<Now> {
     .filter(|n| !n.title.trim().is_empty())
 }
 
+/// Everything that plays now is paused: a new video or song is about to start, and two at once are
+/// a mess. true: something was playing.
+pub fn hush() -> bool {
+    // a blind check: the player that sounds is the user's own
+    if crate::native::dry() {
+        return false;
+    }
+    off(|| {
+        let mut any = false;
+        for s in Manager::RequestAsync()?.get()?.GetSessions()? {
+            if s.GetPlaybackInfo()?.PlaybackStatus()? == Status::Playing {
+                any |= s.TryPauseAsync()?.get()?;
+            }
+        }
+        Ok(any)
+    })
+    .unwrap_or(false)
+}
+
 /// Done through Windows; false: nothing plays there or the player does not take it (then the
 /// caller falls back to the media keys).
 pub fn act(a: Act) -> bool {
+    // a blind check: the player that sounds is the user's own
+    if crate::native::dry() {
+        return false;
+    }
     off(move || {
         let s = session()?;
         let ok = match a {

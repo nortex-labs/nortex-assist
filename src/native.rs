@@ -29,7 +29,40 @@ fn hwnd(h: isize) -> HWND {
     HWND(h as *mut c_void)
 }
 
+/// A hidden copy of the checks: it must not touch the user's windows, so its keys, clicks and
+/// openings go nowhere. Never so in a program given to anybody.
+pub fn dry() -> bool {
+    #[cfg(feature = "lab")]
+    return crate::lab::dry();
+    #[cfg(not(feature = "lab"))]
+    false
+}
+
+/// In the checks: what is in front belongs to the user, keys must not go there.
+pub fn not_ours() -> bool {
+    #[cfg(feature = "lab")]
+    if dry() || crate::lab::strange(foreground()) {
+        crate::logging::trace("  СТЕНД: впереди чужое окно, не трогаю");
+        return true;
+    }
+    false
+}
+
+/// The same for a click: the window under the point.
+pub fn not_ours_at(_x: i32, _y: i32) -> bool {
+    #[cfg(feature = "lab")]
+    if dry() || crate::lab::strange(unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(POINT { x: _x, y: _y }) }.0 as isize) {
+        crate::logging::trace("  СТЕНД: под мышью чужое окно, не трогаю");
+        return true;
+    }
+    false
+}
+
 fn key(vk: u8, up: bool) {
+    // the two keys of `focus_window` say nothing to any window
+    if dry() || (!up && vk != VK_MENU && vk != VK_UNASSIGNED && not_ours()) {
+        return;
+    }
     unsafe { keybd_event(vk, 0, if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, 0) }
 }
 
@@ -66,6 +99,9 @@ const VK_INSERT: u8 = 0x2D;
 
 /// Insert is an "extended" key: without the flag some programs read it as keypad 0.
 fn key_ext(vk: u8, up: bool) {
+    if dry() || (!up && not_ours()) {
+        return;
+    }
     use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, KEYEVENTF_EXTENDEDKEY, MAPVK_VK_TO_VSC};
     unsafe {
         let scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u8;
@@ -83,6 +119,23 @@ pub fn is_terminal(class: &str, exe: &str) -> bool {
         "warp.exe", "code.exe", "code - insiders.exe", "cursor.exe", "windsurf.exe", "vscodium.exe",
     ];
     CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c)) || EXES.iter().any(|e| exe.eq_ignore_ascii_case(e))
+}
+
+/// The blinking text cursor of the window (old programs have the system's own): its place.
+pub fn caret_in(h: isize) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+    unsafe {
+        let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        GetGUIThreadInfo(GetWindowThreadProcessId(hwnd(h), None), &mut info).ok()?;
+        let r = info.rcCaret;
+        if info.hwndCaret.0.is_null() || r.bottom - r.top < 4 {
+            return None;
+        }
+        let mut p = POINT { x: r.left, y: r.top };
+        ClientToScreen(info.hwndCaret, &mut p).ok().ok()?;
+        Some((p.x, p.y + (r.bottom - r.top) / 2, r.right - r.left, r.bottom - r.top))
+    }
 }
 
 pub fn window_class(h: isize) -> String {
@@ -272,6 +325,9 @@ pub fn focus_window(h: isize) {
         key(VK_UNASSIGNED, false);
         key(VK_UNASSIGNED, true);
         key(VK_MENU, true);
+        if windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd(h)).as_bool() {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd(h), windows::Win32::UI::WindowsAndMessaging::SW_RESTORE);
+        }
         let _ = BringWindowToTop(hwnd(h));
         let _ = SetForegroundWindow(hwnd(h));
         let _ = AttachThreadInput(me, foreground_thread, false);
@@ -285,6 +341,11 @@ pub fn cursor_pos() -> (i32, i32) {
         let _ = GetCursorPos(&mut p);
     }
     (p.x, p.y)
+}
+
+/// The window takes the whole monitor, the taskbar too: it is over the full screen already.
+pub fn covers_monitor(h: isize) -> bool {
+    window_rect(h).is_some_and(|(x, y, w, ht)| (x, y, w as i32, ht as i32) == monitor_at(x + w as i32 / 2, y + ht as i32 / 2))
 }
 
 /// Window rectangle (x, y, w, h) in physical pixels.
@@ -385,17 +446,107 @@ pub fn set_window_alpha(h: isize, alpha: f32) {
     }
 }
 
-/// A window that the mouse goes through and that never takes the focus or shows in the taskbar
-/// (the drawings over the screen). Applied after each show: the toolkit rewrites the style.
-pub fn set_click_through(h: isize) {
-    use windows::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT;
+/// One of the assistant's little windows: never takes the focus, is not in Alt+Tab (a mascot was
+/// found there, as if it was a program), lets the clicks through when asked to. Windows' styles are
+/// written anew by the window library on every show, so this is called again and again.
+pub fn overlay_style(h: isize, through: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_APPWINDOW, WS_EX_TRANSPARENT};
     unsafe {
         let cur = GetWindowLongPtrW(hwnd(h), GWL_EXSTYLE) as u32;
-        let next = cur | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0;
+        let mut next = (cur | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
+        if through {
+            next |= WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+        }
         if next != cur {
             SetWindowLongPtrW(hwnd(h), GWL_EXSTYLE, next as isize);
         }
     }
+}
+
+/// Over all the other windows, those that are always on top too: the one raised last wins.
+pub fn raise(h: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_TOPMOST, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE};
+    unsafe {
+        let _ = SetWindowPos(hwnd(h), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
+/// Not on top of everything any more, or something of another program lies over it (over one of
+/// `spots`, when only those places of it matter).
+pub fn covered(h: isize, spots: Option<&[(i32, i32, i32, i32)]>) -> bool {
+    unsafe { GetWindowLongPtrW(hwnd(h), GWL_EXSTYLE) as u32 & 0x8 == 0 || !over(h, spots).is_empty() }
+}
+
+/// Where the assistant's own little windows are (the card, the mascot, crosses), not the big
+/// see-through ones for drawings: (left, top, right, bottom).
+pub fn own_small_windows() -> Vec<(i32, i32, i32, i32)> {
+    use windows::core::BOOL;
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsWindowVisible};
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(lp.0 as *mut Vec<isize>) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        // a tool window that never takes the keyboard: an overlay, not the settings
+        if pid == std::process::id() && unsafe { IsWindowVisible(h) }.as_bool() && unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32 & 0x0800_0080 == 0x0800_0080 {
+            list.push(h.0 as isize);
+        }
+        BOOL(1)
+    }
+    let mut found: Vec<isize> = Vec::new();
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut found as *mut _ as isize)) };
+    found.into_iter().filter_map(window_rect).filter(|r| r.2 < 1200 && r.3 < 700).map(|(x, y, w, h)| (x - 2, y - 2, x + w as i32 + 2, y + h as i32 + 2)).collect()
+}
+
+#[cfg(feature = "lab")]
+pub fn windows_over(h: isize, spots: Option<&[(i32, i32, i32, i32)]>) -> Vec<String> {
+    over(h, spots).into_iter().map(|o| format!("{} «{}» {}", window_class(o), crate::wintext::title(o), process_name(o))).collect()
+}
+
+/// Windows of other programs that lie over ours where it is: from the nearest one up.
+fn over(h: isize, spots: Option<&[(i32, i32, i32, i32)]>) -> Vec<isize> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindow, IsIconic, IsWindowVisible, GW_HWNDPREV};
+    let mut out = Vec::new();
+    let Some((x, y, w, ht)) = window_rect(h) else { return out };
+    let whole = [(x, y, x + w as i32, y + ht as i32)];
+    let spots = spots.unwrap_or(&whole);
+    let mut me = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd(h), Some(&mut me)) };
+    let mut cur = hwnd(h);
+    for _ in 0..500 {
+        let Ok(up) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else { break };
+        if up.0.is_null() {
+            break;
+        }
+        cur = up;
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(up, Some(&mut pid)) };
+        if pid == me || !unsafe { IsWindowVisible(up) }.as_bool() || unsafe { IsIconic(up) }.as_bool() {
+            continue;
+        }
+        let mut cloaked = 0u32;
+        let _ = unsafe { DwmGetWindowAttribute(up, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4) };
+        // see-through ones (drawings of other programs, a cursor's trail) do not hide anything
+        if cloaked != 0 || unsafe { GetWindowLongPtrW(up, GWL_EXSTYLE) } as u32 & 0x20 != 0 {
+            continue;
+        }
+        let Some((ox, oy, ow, oh)) = window_rect(up.0 as isize) else { continue };
+        // the shell's own specks (a pixel in the corner) hide nothing either
+        if ow > 2 && oh > 2 && spots.iter().any(|&(l, t, r, b)| ox < r && l < ox + ow as i32 && oy < b && t < oy + oh as i32) {
+            out.push(up.0 as isize);
+        }
+    }
+    out
+}
+
+#[cfg(feature = "lab")]
+pub fn ex_style(h: isize) -> u32 {
+    unsafe { GetWindowLongPtrW(hwnd(h), GWL_EXSTYLE) as u32 }
+}
+
+#[cfg(feature = "lab")]
+pub fn really_visible(h: isize) -> bool {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd(h)) }.as_bool()
 }
 
 /// Debug: the window's extended style, and whether the window found under its middle is itself.
@@ -527,6 +678,11 @@ pub fn acquire_single_instance() -> bool {
     // test copies with their own data folder run next to the user's copy
     #[cfg(debug_assertions)]
     if std::env::var("NORTEX_DATA_DIR").is_ok() {
+        return true;
+    }
+    // the lab's copies differ by their ports
+    #[cfg(feature = "lab")]
+    if std::env::var("NORTEX_LAB_PORT").is_ok_and(|p| p != "8790") {
         return true;
     }
     unsafe {

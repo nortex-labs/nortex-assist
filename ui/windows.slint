@@ -211,29 +211,73 @@ export struct InkShape { d: string, color: color, width: float, fill: bool, vw: 
 // `hint`: the mascot's own words by a mark, handwritten
 export struct InkText { x: float, y: float, text: string, color: color, size: float, hint: bool, fresh: bool }
 
+// Drawn with lines: as a letter ("✕") it came out as an empty box where the font has none.
+component Cross inherits Path {
+    width: 10px;
+    height: 10px;
+    viewbox-width: 10;
+    viewbox-height: 10;
+    commands: "M 0 0 L 10 10 M 10 0 L 0 10";
+    stroke: #ffffff;
+    stroke-width: 2.4px;
+}
+
 // The cross in the corner of a drawing: clicked, that drawing is gone.
 export component InkClose inherits Window {
     no-frame: true;
     always-on-top: true;
     background: transparent;
     title: "Nortex Assist — erase";
-    width: 26px;
-    height: 26px;
+    width: 30px;
+    height: 30px;
     callback erase();
     Rectangle {
-        border-radius: 13px;
-        background: ta.has-hover ? #e5484d : #1c1d22d0;
-        border-width: 1px;
-        border-color: #ffffff70;
-        Text {
-            text: "✕";
-            color: #ffffff;
-            font-size: 12px;
-            font-weight: 700;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
+        x: 1px;
+        y: 1px;
+        width: 28px;
+        height: 28px;
+        border-radius: 14px;
+        background: ta.has-hover ? #e5484d : #1c1d22;
+        border-width: 2px;
+        border-color: #ffffff;
+        Cross {}
         ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.erase(); }
+        }
+    }
+}
+
+// Several drawings on the screen: one button for all of them, at the top.
+export component InkClear inherits Window {
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    title: "Nortex Assist — erase all";
+    default-font-family: "Segoe UI";
+    in property <string> label: "Убрать всё";
+    out property <length> full-width: word.preferred-width + 56px;
+    width: 160px;
+    height: 38px;
+    callback erase();
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 2px;
+        width: root.full-width - 4px;
+        height: 34px;
+        border-radius: 17px;
+        background: all.has-hover ? #e5484d : #1c1d22;
+        border-width: 2px;
+        border-color: #ffffff;
+        Cross { x: 16px; }
+        word := Text {
+            x: 36px;
+            text: root.label;
+            color: #ffffff;
+            font-size: 13px;
+            font-weight: 600;
+        }
+        all := TouchArea {
             mouse-cursor: pointer;
             clicked => { root.erase(); }
         }

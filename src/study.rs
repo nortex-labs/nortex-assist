@@ -916,6 +916,9 @@ pub fn next_button(elems: &[Elem]) -> Option<&Elem> {
 fn scroll_win(win: isize, notches: i32) -> (i32, i32) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_WHEEL};
     let at = middle_of(win);
+    if crate::native::not_ours_at(at.0, at.1) {
+        return at;
+    }
     screen::glide(at.0, at.1);
     unsafe {
         mouse_event(MOUSEEVENTF_WHEEL, 0, 0, notches * 120, 0);
@@ -1070,7 +1073,7 @@ mod tests {
 
     #[test]
     fn buttons() {
-        let el = |name: &str| Elem { name: name.into(), role: "button", x: 0, y: 0, w: 0, h: 0, on: None };
+        let el = |name: &str| Elem { name: name.into(), role: "button", x: 0, y: 0, w: 0, h: 0, on: None, more: String::new() };
         let list = vec![el("Назад"), el("Завершить тест"), el("Далее")];
         assert_eq!(next_button(&list).map(|e| e.name.as_str()), Some("Далее"));
         let list = vec![el("Назад"), el("Завершить тест")];
@@ -1150,16 +1153,16 @@ mod tests {
             let _ = SetCursorPos(wx + ww as i32 / 2, wy + 300);
         }
         std::thread::sleep(Duration::from_millis(800));
-        let a = screen::seen(&[]);
+        let a = screen::seen();
         std::thread::sleep(Duration::from_millis(1500));
-        let b = screen::seen(&[]);
-        println!("left alone: changed = {}", a.changed(&b, screen::cursor()));
+        let b = screen::seen();
+        println!("left alone: changed = {}", a.changed(&b, screen::cursor(), &[]).unwrap_or(true));
         // a click on an empty part of the page: nothing to see (a missed click)
         screen::mark_mouse();
         assert!(screen::click(wx + ww as i32 - 120, wy + 420, 0));
         std::thread::sleep(Duration::from_millis(900));
-        let miss = screen::seen(&[]);
-        let missed = b.changed(&miss, screen::cursor());
+        let miss = screen::seen();
+        let missed = b.changed(&miss, screen::cursor(), &[]).unwrap_or(true);
         println!("empty click: changed = {missed}");
         // the name typed into its field: something to see
         let field = screen::elements(h).into_iter().find(|e| e.is_field()).expect("no field");
@@ -1167,13 +1170,13 @@ mod tests {
         assert!(screen::click(field.x, field.y, 0));
         crate::command::type_text("Иван");
         std::thread::sleep(Duration::from_millis(600));
-        let c = screen::seen(&[]);
-        println!("typed: changed = {}, user moved = {}", b.changed(&c, screen::cursor()), screen::user_moved());
+        let c = screen::seen();
+        println!("typed: changed = {}, user moved = {}", b.changed(&c, screen::cursor(), &[]).unwrap_or(true), screen::user_moved());
         let next = screen::elements(h).into_iter().find(|e| e.name == "Далее").expect("no Далее");
         assert!(screen::click(next.x, next.y, 0));
         std::thread::sleep(Duration::from_millis(900));
-        let d = screen::seen(&[]);
-        println!("Далее: changed = {}", c.changed(&d, screen::cursor()));
+        let d = screen::seen();
+        println!("Далее: changed = {}", c.changed(&d, screen::cursor(), &[]).unwrap_or(true));
         // the user's hand
         let (x, y) = screen::cursor();
         unsafe {
@@ -1182,7 +1185,7 @@ mod tests {
         println!("hand: user moved = {}", screen::user_moved());
         let _ = child.kill();
         crate::study::close_test_edge();
-        assert!(!missed && !a.changed(&b, screen::cursor()) && b.changed(&c, screen::cursor()) && c.changed(&d, screen::cursor()) && screen::user_moved());
+        assert!(!missed && !a.changed(&b, screen::cursor(), &[]).unwrap_or(true) && b.changed(&c, screen::cursor(), &[]).unwrap_or(true) && c.changed(&d, screen::cursor(), &[]).unwrap_or(true) && screen::user_moved());
     }
 
     fn live_quiz(file: &str, want: &str) {

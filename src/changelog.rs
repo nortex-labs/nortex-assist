@@ -39,6 +39,28 @@ const fn f(ru: &'static str, en: &'static str) -> Item {
 
 pub const VERSIONS: &[Version] = &[
     Version {
+        version: "1.6.1",
+        date: (22, 12),
+        items: &[
+            n("Напоминания по часам: «напомни в восемь вечера». Не пропадают после перезапуска, отменяются словами.", "Reminders by the clock: “remind me at eight in the evening”. They survive a restart and can be cancelled by voice."),
+            n("Новые команды: «закрой остальные вкладки», «найди похожую песню по …», «поставь курсор на центр».", "New commands: “close the other tabs”, “find a song like …”, “put the pointer in the middle”."),
+            b("YouTube и SoundCloud открываются в уже открытой вкладке, а не каждый раз в новой.", "YouTube and SoundCloud open in the tab they are already in, not in a new one every time."),
+            b("Помощник проверяет себя по экрану: «готово» говорит, только когда видит, что получилось. Не вышло — пробует иначе или говорит почему.", "The helper checks itself on the screen: it says done only when it sees that it worked. If not, it tries another way or tells you why."),
+            b("Своё имя лучше слышит поверх музыки и видео. А «сделай тише», «поставь на паузу» и «следующая песня» понимает при музыке и без имени.", "It hears its name better over music and videos. And “turn it down”, “pause it” and “next song” work over music without the name."),
+            b("Частые просьбы выполняет сразу, даже сказанные по-своему: «чуть потише», «включи второй», «ладно, закрой браузер».", "Everyday requests are done at once, even in your own words: “a bit quieter”, “play the second one”, “all right, close the browser”."),
+            b("Пишет текст в поля Claude, ChatGPT и страниц в Edge и Firefox.", "Types into the fields of Claude, ChatGPT and web pages in Edge and Firefox."),
+            b("Прежде чем стереть весь текст, удалить или отправить, спрашивает.", "Asks before erasing all the text, deleting or sending."),
+            f("«Похожая песня» на SoundCloud уводила на YouTube или включала ту же самую песню.", "A similar song asked for on SoundCloud opened on YouTube or was the very same song."),
+            f("На SoundCloud включалась песня, закрытая для вашей страны, и ничего не играло.", "SoundCloud opened a song closed for your country, and nothing played."),
+            f("«Включи второй» могло искать ролик без конца, если сверху на странице реклама.", "“Play the second one” could search for the video endlessly when the page began with an advertisement."),
+            f("«Сделай саундклауд на весь экран» увеличивало ответ помощника, а не сайт.", "“SoundCloud over the whole screen” made the helper's answer bigger instead of the site."),
+            f("«Листай ниже» иногда говорило «готово», а страница стояла на месте.", "“Scroll down” sometimes said done while the page did not move."),
+            f("Посторонний звук отменял вопрос «да или нет», а «окей» из видео считалось согласием.", "A sound in the room cancelled the “yes or no” question, and an “okay” from a video counted as a yes."),
+            f("«Открой браузер» открывал ещё одно окно, если браузер был свёрнут.", "“Open the browser” opened one more window when the browser was minimized."),
+            f("Окно замирало, пока помощник открывал программу или ждал плеер.", "The window froze while the helper was opening a program or waiting for a player."),
+        ],
+    },
+    Version {
         version: "1.6.0",
         date: (18, 12),
         items: &[

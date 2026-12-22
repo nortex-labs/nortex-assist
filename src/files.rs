@@ -75,6 +75,7 @@ pub fn place_of(words: &str) -> Option<&'static str> {
 
 pub fn place_dir(place: &str) -> Option<PathBuf> {
     match place {
+        "here" => folder_in_front(),
         "desktop" => dirs::desktop_dir(),
         "downloads" => dirs::download_dir(),
         "documents" => dirs::document_dir(),
@@ -86,8 +87,52 @@ pub fn place_name(place: &str) -> &'static str {
     match place {
         "downloads" => "в Загрузках",
         "documents" => "в Документах",
+        "here" if folder_in_front().is_some() => "в этой папке",
         _ => "на рабочем столе",
     }
+}
+
+/// The folder open in the Explorer window in front ("сделай тут папку"); None: another program.
+pub fn folder_in_front() -> Option<PathBuf> {
+    use windows::core::Interface;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Shell::{IShellWindows, IWebBrowserApp, ShellWindows};
+    let fg = crate::screen::foreground();
+    let title = crate::wintext::title(fg);
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let all: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
+        let mut here = Vec::new();
+        for i in 0..all.Count().ok()? {
+            let Some(w) = all.Item(&VARIANT::from(i)).ok().and_then(|d| d.cast::<IWebBrowserApp>().ok()) else { continue };
+            if w.HWND().is_ok_and(|h| h.0 as isize == fg) {
+                if let Some(p) = w.LocationURL().ok().and_then(|u| from_url(&u.to_string())).filter(|p| p.is_dir()) {
+                    here.push((w.LocationName().map(|n| n.to_string()).unwrap_or_default(), p));
+                }
+            }
+        }
+        // tabs of one window: the one its title tells of
+        let k = here.iter().position(|(n, _)| !n.is_empty() && title.starts_with(n.as_str())).or((here.len() == 1).then_some(0))?;
+        Some(here.swap_remove(k).1)
+    }
+}
+
+/// "file:///C:/My%20files" → the path.
+fn from_url(url: &str) -> Option<PathBuf> {
+    let s = url.strip_prefix("file:///")?.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let hex = (s[i] == b'%').then(|| s.get(i + 1..i + 3)).flatten().and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(match hex {
+            Some(b) => b,
+            None if s[i] == b'/' => b'\\',
+            None => s[i],
+        });
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8(out).ok().map(PathBuf::from)
 }
 
 /// Where Claude Code's tasks are worked on.
@@ -247,7 +292,7 @@ fn nice(editor: &str) -> &str {
 /// A new empty file (or a folder, `ext` "dir"); a free name when it is taken.
 pub fn create(name: &str, ext: &str, place: &str) -> Result<PathBuf, String> {
     let dir = place_dir(place).or_else(dirs::desktop_dir).ok_or("Не нашёл рабочий стол")?;
-    let base = if name.trim().is_empty() { if ext == "dir" { "Новая папка".to_string() } else { "новый файл".to_string() } } else { name.trim().to_string() };
+    let base = if name.trim().is_empty() { crate::i18n::tr(if ext == "dir" { "Новая папка" } else { "новый файл" }) } else { name.trim().to_string() };
     let base: String = base.chars().filter(|c| !r#"<>:"/\|?*"#.contains(*c)).collect();
     for k in 1..100 {
         let stem = if k == 1 { base.clone() } else { format!("{base} {k}") };
@@ -263,6 +308,12 @@ pub fn create(name: &str, ext: &str, place: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_urls() {
+        assert_eq!(from_url("file:///D:/nortex%20lab/%D0%BE%D1%82%D0%BF%D1%83%D1%81%D0%BA"), Some(PathBuf::from("D:\\nortex lab\\отпуск")));
+        assert_eq!(from_url("https://ya.ru"), None);
+    }
 
     #[test]
     fn names_and_sounds() {

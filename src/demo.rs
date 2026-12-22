@@ -65,7 +65,7 @@ fn snap(out: &Path, name: &str) {
 
 /// Sets the window to a logical size (and keeps it pinned, so it does not hide without focus).
 fn size(w: f32, h: f32) {
-    with_app(|a| {
+    with_app(move |a| {
         let scale = a.ui().window().scale_factor();
         let mut r = a.window_rect();
         r.w = (w * scale) as u32;
@@ -97,17 +97,17 @@ fn run_live(out: PathBuf) {
         .unwrap_or((true, String::new()))
     };
     let steps: Vec<(&'static str, Step)> = vec![
-        ("L1-text", Box::new(|| with_app(|a| {
+        ("L1-text", Box::new(|| with_app(move |a| {
             a.new_chat();
             a.send(super::Request { text: "Столица Австралии? A) Сидней B) Канберра C) Мельбурн".into(), ..Default::default() }, Some("Столица Австралии?".into()), "Столица Австралии? A) Сидней B) Канберра C) Мельбурн".into(), false);
         }))),
-        ("L2-explain", Box::new(|| with_app(|a| a.ask_next("Объясни".into())))),
-        ("L3-another", Box::new(|| with_app(|a| a.retry()))),
-        ("L4-math", Box::new(|| with_app(|a| {
+        ("L2-explain", Box::new(|| with_app(move |a| a.ask_next("Объясни".into())))),
+        ("L3-another", Box::new(|| with_app(move |a| a.retry()))),
+        ("L4-math", Box::new(|| with_app(move |a| {
             a.new_chat();
             a.send(super::Request { text: "Реши уравнение x^2 - 4x - 5 = 0".into(), ..Default::default() }, Some("Реши уравнение x^2 - 4x - 5 = 0".into()), "Реши уравнение x² − 4x − 5 = 0".into(), false);
         }))),
-        ("L5-voice", Box::new(|| with_app(|a| {
+        ("L5-voice", Box::new(|| with_app(move |a| {
             // a recorded phrase instead of the microphone: Whisper on Groq, then the question
             let Ok(path) = std::env::var("NORTEX_VOICE_FILE") else { return };
             let Ok(bytes) = std::fs::read(path) else { return };
@@ -118,7 +118,7 @@ fn run_live(out: PathBuf) {
             a.voice = Some(super::VoiceRun { rec: None, started: std::time::Instant::now(), popup: true, by_key: false, command: false, selection: std::sync::Arc::new(std::sync::Mutex::new(None)), transcribing: true, id });
             std::thread::spawn(move || {
                 let res = crate::voice::transcribe(&cfg, &samples);
-                let _ = slint::invoke_from_event_loop(move || with_app(|a| a.voice_done(id, res)));
+                let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.voice_done(id, res)));
             });
         }))),
     ];
@@ -128,7 +128,7 @@ fn run_live(out: PathBuf) {
     let state = Rc::new(RefCell::new((0usize, false, std::time::Instant::now())));
     let timer = Rc::new(Timer::default());
     let t2 = timer.clone();
-    with_app(|a| {
+    with_app(move |a| {
         a.pinned = true;
         a.open_chat();
     });
@@ -175,7 +175,7 @@ pub fn run(out: PathBuf) {
     };
 
     at(0, Box::new(|| {
-        with_app(|a| {
+        with_app(move |a| {
             a.pinned = true;
             a.ui().set_pinned(false);
             a.open_chat();
@@ -191,7 +191,7 @@ pub fn run(out: PathBuf) {
     }
     if want("2") {
         at(300, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.new_chat();
                 let (q, t) = sample();
                 a.turns.push(answer(q, t, true));
@@ -204,16 +204,16 @@ pub fn run(out: PathBuf) {
             at(300, Box::new(move || size(w, h)));
             at(500, shot(name));
         }
-        at(100, Box::new(|| with_app(|a| { a.ui().set_demo_hover(true); a.toggle_more(0) })));
+        at(100, Box::new(|| with_app(move |a| { a.ui().set_demo_hover(true); a.toggle_more(0) })));
         at(400, shot("2-answer-more.png"));
-        at(100, Box::new(|| with_app(|a| a.ui().set_copied(0))));
+        at(100, Box::new(|| with_app(move |a| a.ui().set_copied(0))));
         at(400, shot("2-answer-copied.png"));
-        at(100, Box::new(|| { with_app(|a| a.ui().set_copied(-1)); size(380.0, 220.0) }));
+        at(100, Box::new(|| { with_app(move |a| a.ui().set_copied(-1)); size(380.0, 220.0) }));
     }
     if want("3") {
         // a dialog: the older turn folded, Gemini answered instead of Groq
         at(300, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.new_chat();
                 a.turns.push(answer("Столица Австралии? A) Сидней B) Канберра C) Мельбурн", "**B) Канберра**", false));
                 let mut t = answer("Объясни", "Канберру построили как компромисс между Сиднеем и Мельбурном: оба города хотели быть столицей, поэтому в 1908 году выбрали место между ними.\n\n- Сидней — самый большой город\n- Мельбурн был временной столицей до 1927 года", true);
@@ -224,7 +224,7 @@ pub fn run(out: PathBuf) {
         }));
         at(600, shot("3-dialog.png"));
         at(100, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.new_chat();
                 let mut t = answer("Переведи на английский: доброе утро", "Ошибка: Лимит запросов Groq. Подожди немного и повтори.\nДобавь ключ ещё одной нейросети — тогда в такие моменты будет отвечать она.", true);
                 t.is_error = true;
@@ -238,7 +238,7 @@ pub fn run(out: PathBuf) {
     if want("4") {
         // voice inside the window and the pill
         at(300, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.new_chat();
                 a.composer = Some(Composer::Free);
                 let ui = a.ui();
@@ -251,7 +251,7 @@ pub fn run(out: PathBuf) {
         }));
         at(600, shot("4-voice-window.png"));
         at(100, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.ui().set_recording(false);
                 a.hide_pill();
             })
@@ -260,7 +260,7 @@ pub fn run(out: PathBuf) {
     if want("5") {
         // the settings: every section, a question to the mascot, the light theme
         at(300, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.open_settings();
                 let ui = a.ui();
                 ui.set_key_state(2);
@@ -268,33 +268,33 @@ pub fn run(out: PathBuf) {
             })
         }));
         for (page, name) in [(0, "5-settings-ai.png"), (1, "5-settings-voice.png"), (2, "5-settings-keys.png"), (3, "5-settings-look.png"), (4, "5-settings-app.png")] {
-            at(200, Box::new(move || with_app(|a| a.ui().set_set_page(page))));
+            at(200, Box::new(move || with_app(move |a| a.ui().set_set_page(page))));
             at(600, shot(name));
         }
-        at(100, Box::new(|| with_app(|a| {
+        at(100, Box::new(|| with_app(move |a| {
             a.ui().set_set_page(1);
             a.ui().set_helper_on(true);
         })));
         at(600, shot("5-settings-voice-on.png"));
-        at(100, Box::new(|| with_app(|a| a.ui().set_helper_on(false))));
-        at(100, Box::new(|| with_app(|a| {
+        at(100, Box::new(|| with_app(move |a| a.ui().set_helper_on(false))));
+        at(100, Box::new(|| with_app(move |a| {
             a.ui().set_ask_text("как сделать окно прозрачнее".into());
             a.settings_ask("как сделать окно прозрачнее");
         })));
         at(1200, shot("5-settings-ask.png"));
-        at(100, Box::new(|| with_app(|a| {
+        at(100, Box::new(|| with_app(move |a| {
             a.ui().set_set_page(4);
             a.ui().set_news_open(true);
         })));
         at(700, shot("5-settings-news.png"));
-        at(100, Box::new(|| with_app(|a| {
+        at(100, Box::new(|| with_app(move |a| {
             a.ui().set_news_open(false);
             a.ui().set_set_page(3);
             a.cfg.theme = "light".into();
             a.apply_theme();
         })));
         at(600, shot("5-settings-light.png"));
-        at(100, Box::new(|| with_app(|a| {
+        at(100, Box::new(|| with_app(move |a| {
             a.cfg.theme = "dark".into();
             a.apply_theme();
             a.close_settings();
@@ -316,7 +316,7 @@ pub fn run(out: PathBuf) {
             }
         }
         at(300, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.new_chat();
                 a.turns.push(answer("Почему небо голубое?", "**Из-за рассеяния света**: синие лучи рассеиваются в воздухе сильнее красных.\n\nСолнечный свет состоит из всех цветов. Молекулы воздуха меньше длины волны, поэтому короткие волны отклоняются во все стороны.\n\n- синий рассеивается примерно в 5 раз сильнее красного\n- фиолетовый ещё сильнее, но его мало в свете Солнца\n\nНа закате свет идёт через толстый слой воздуха, синий уходит в стороны, остаётся красный.", true));
                 a.composer = Some(Composer::FollowUp);
@@ -335,14 +335,14 @@ pub fn run(out: PathBuf) {
             at(50, Box::new(move || mouse(60.0, y, false)));
         }
         at(300, shot("15-more-pointed.png"));
-        at(50, Box::new(|| with_app(|a| a.toggle_more(0))));
+        at(50, Box::new(|| with_app(move |a| a.toggle_more(0))));
         at(500, shot("15-opened.png"));
-        at(50, Box::new(|| with_app(|a| a.open_settings())));
+        at(50, Box::new(|| with_app(move |a| a.open_settings())));
         at(500, Box::new(|| mouse(400.0, 430.0, false)));
         at(400, shot("15-setting-hint.png"));
         at(50, Box::new(|| mouse(60.0, 145.0, true)));
         at(500, shot("15-nav-clicked.png"));
-        at(50, Box::new(|| with_app(|a| a.close_settings())));
+        at(50, Box::new(|| with_app(move |a| a.close_settings())));
     }
     if want("16") {
         // the whole way of a spoken question (NORTEX_VOICE_FILE instead of the microphone): which
@@ -385,7 +385,7 @@ pub fn run(out: PathBuf) {
     if want("14") {
         // the history with a few talks (written to the demo's own data folder), the empty window
         // that offers them, the first start
-        at(300, Box::new(|| with_app(|a| {
+        at(300, Box::new(|| with_app(move |a| {
             a.history.clear();
             for (q, t) in [("[скриншот] - Реши задачу", ANSWER), ("Кто написал «Капитанскую дочку»?", "**А. С. Пушкин**, 1836 год."), ("Переведи: доброе утро", "**Good morning**"), ("Столица Молдовы?", "**Кишинёв**")] {
                 a.history.add(true, q, t);
@@ -397,23 +397,23 @@ pub fn run(out: PathBuf) {
         at(500, shot("14-recent-380x220.png"));
         at(100, Box::new(|| size(400.0, 460.0)));
         at(500, shot("14-recent-400x460.png"));
-        at(100, Box::new(|| with_app(|a| a.toggle_history())));
+        at(100, Box::new(|| with_app(move |a| a.toggle_history())));
         at(600, shot("14-history.png"));
-        at(100, Box::new(|| with_app(|a| {
+        at(100, Box::new(|| with_app(move |a| {
             a.history_show(3);
             a.hide_hist();
             a.setup_start();
         })));
         at(600, shot("14-setup-1.png"));
-        at(100, Box::new(|| with_app(|a| a.setup_next())));
+        at(100, Box::new(|| with_app(move |a| a.setup_next())));
         at(500, shot("14-setup-2.png"));
-        at(100, Box::new(|| with_app(|a| {
+        at(100, Box::new(|| with_app(move |a| {
             a.setup_next();
             a.news_pending = true;
             a.refresh_notice();
         })));
         at(500, shot("14-notice.png"));
-        at(100, Box::new(|| with_app(|a| {
+        at(100, Box::new(|| with_app(move |a| {
             a.news_pending = false;
             a.refresh_notice();
         })));
@@ -422,7 +422,7 @@ pub fn run(out: PathBuf) {
     if want("6") {
         // light theme
         at(300, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.cfg.theme = "light".into();
                 a.apply_theme();
                 a.new_chat();
@@ -435,14 +435,14 @@ pub fn run(out: PathBuf) {
         }));
         at(600, shot("6-light-answer.png"));
         at(100, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.new_chat();
                 a.update_placeholder();
             })
         }));
         at(500, shot("6-light-empty.png"));
         at(100, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.cfg.theme = "dark".into();
                 a.apply_theme();
             })
@@ -451,7 +451,7 @@ pub fn run(out: PathBuf) {
     if want("7") {
         // "on top"
         at(300, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.new_chat();
                 a.turns.push(answer("[скриншот]", "B) Канберра", true));
                 a.render();
@@ -459,22 +459,22 @@ pub fn run(out: PathBuf) {
             })
         }));
         at(700, shot("7-overlay.png"));
-        at(100, Box::new(|| with_app(|a| a.show_window())));
+        at(100, Box::new(|| with_app(move |a| a.show_window())));
     }
     if want("10") {
         // modes: "Для тестов" from the title bar, the list of modes, "Свой" saved on first pick
         let o = out.clone();
         at(300, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.new_chat();
                 a.pick_mode(1);
             })
         }));
         at(500, shot("10-test-mode.png"));
-        at(100, Box::new(|| with_app(|a| a.ui().set_demo_mode_menu(true))));
+        at(100, Box::new(|| with_app(move |a| a.ui().set_demo_mode_menu(true))));
         at(500, shot("10-menu.png"));
         at(100, Box::new(move || {
-            with_app(|a| {
+            with_app(move |a| {
                 a.ui().set_demo_mode_menu(false);
                 let mut log = format!("test: overlay={} opacity={} index={}
 ", a.cfg.overlay_mode, a.cfg.opacity(), a.cfg.mode_index());
@@ -493,13 +493,13 @@ pub fn run(out: PathBuf) {
                 a.cfg.text_scale = Some(100);
             })
         }));
-        at(300, Box::new(|| with_app(|a| a.ui().set_demo_mode_menu(false))));
+        at(300, Box::new(|| with_app(move |a| a.ui().set_demo_mode_menu(false))));
     }
     if want("11") {
         // the web: an answer that looked things up (mark, sources folded and open), the button
         // "check on the web" switched on next to the field
         at(300, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.new_chat();
                 let (q, t) = if crate::i18n::is_en() {
                     ("Euro to Moldovan leu today?", "Today the National Bank of Moldova rate is **1 EUR = 20.19 MDL**.\n<<<SOURCES>>> [Exchange rates · National Bank of Moldova](https://bnm.md/en/content/exchange-rates) | [EUR/MDL — curs.md](https://www.curs.md/en)\n<<<NEXT>>> And the dollar? | Rate a week ago")
@@ -514,11 +514,11 @@ pub fn run(out: PathBuf) {
             })
         }));
         at(500, shot("11-web.png"));
-        at(100, Box::new(|| with_app(|a| a.toggle_sources(0))));
+        at(100, Box::new(|| with_app(move |a| a.toggle_sources(0))));
         at(100, Box::new(|| size(380.0, 320.0)));
         at(500, shot("11-web-sources.png"));
         at(100, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 // searched, but no page addresses known (Gemini 4 sometimes)
                 a.turns[0].text = "Сегодня по курсу НБМ **1 евро = 20,19 лея**.\n<<<SOURCES>>>".into();
                 a.web_check = false;
@@ -543,7 +543,7 @@ pub fn run(out: PathBuf) {
             let (cw, ch, cpx) = crate::clip::crop_rgba(w, h, &px, [0.0, 0.0, 1.0, 0.5]);
             let found = crate::ocr::recognize(cw, ch, &cpx);
             let _ = std::fs::write(o.join("8-ocr.txt"), format!("{found:?}"));
-            with_app(|a| {
+            with_app(move |a| {
                 a.shot_auto = true;
                 let my = a.snip_token.load(std::sync::atomic::Ordering::SeqCst);
                 a.open_picker(Some((0, 0, w, h, px)), my, false);
@@ -556,7 +556,7 @@ pub fn run(out: PathBuf) {
         }));
         // the bottom right corner is grabbed and pulled down to the right
         at(600, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 use slint::platform::{PointerEventButton, WindowEvent};
                 use slint::LogicalPosition;
                 let Some(p) = &a.picker else { return };
@@ -578,7 +578,7 @@ pub fn run(out: PathBuf) {
         }));
         let o = out.clone();
         at(600, Box::new(move || {
-            with_app(|a| {
+            with_app(move |a| {
                 if let Some(p) = &a.picker {
                     if let Ok(buf) = p.window().take_snapshot() {
                         if let Some(img) = image::RgbaImage::from_raw(buf.width(), buf.height(), buf.as_bytes().to_vec()) {
@@ -593,7 +593,7 @@ pub fn run(out: PathBuf) {
         at(2500, shot("8-translate-answer.png"));
         // a typed question about a whole-picture selection
         at(100, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 let Ok(path) = std::env::var("NORTEX_DEMO_IMAGE") else { return };
                 let Ok(img) = image::open(&path) else { return };
                 let img = img.to_rgba8();
@@ -622,14 +622,14 @@ pub fn run(out: PathBuf) {
             let text = crate::wintext::read(h);
             let title = crate::wintext::title(h);
             let _ = std::fs::write(o.join("9-window.txt"), format!("title: {title}\nms: {}\nchars: {}\n\n{text}", t0.elapsed().as_millis(), text.chars().count()));
-            with_app(|a| {
+            with_app(move |a| {
                 let my = a.snip_token.load(std::sync::atomic::Ordering::SeqCst);
                 a.window_text_ready(title, text, my);
             });
         }));
         at(700, shot("9-window-composer.png"));
         // Enter with an empty field: "retell briefly"
-        at(100, Box::new(|| with_app(|a| a.submit(String::new()))));
+        at(100, Box::new(|| with_app(move |a| a.submit(String::new()))));
         at(2500, shot("9-window-answer.png"));
         // the area picker with the "whole window" button in its hint
         let o = out.clone();
@@ -638,7 +638,7 @@ pub fn run(out: PathBuf) {
             let Ok(img) = image::open(&path) else { return };
             let img = img.to_rgba8();
             let (w, h) = img.dimensions();
-            with_app(|a| {
+            with_app(move |a| {
                 a.shot_auto = true;
                 a.win_target = Some((0, "Тестовая статья про Канберру — Google Chrome".into()));
                 let my = a.snip_token.load(std::sync::atomic::Ordering::SeqCst);
@@ -646,7 +646,7 @@ pub fn run(out: PathBuf) {
             });
             let o = o.clone();
             Timer::single_shot(Duration::from_millis(700), move || {
-                with_app(|a| {
+                with_app(move |a| {
                     if let Some(p) = &a.picker {
                         if let Ok(buf) = p.window().take_snapshot() {
                             if let Some(img) = image::RgbaImage::from_raw(buf.width(), buf.height(), buf.as_bytes().to_vec()) {
@@ -671,16 +671,16 @@ pub fn run(out: PathBuf) {
             }
         }
         at(300, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 let en = crate::i18n::is_en();
                 a.live_heard = Some((if en { "play some jazz on youtube" } else { "включи джаз на ютубе" }.into(), Instant::now()));
                 a.live(0, "Включаю: джаз");
             })
         }));
         let o = out.clone();
-        at(700, Box::new(move || with_app(|a| if let Some(p) = &a.pill { grab(p.window(), &o, "12-card-working.png") })));
+        at(700, Box::new(move || with_app(move |a| if let Some(p) = &a.pill { grab(p.window(), &o, "12-card-working.png") })));
         at(100, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.memory.look.color = "#ff3b30".into();
                 a.memory.look.place = (1, -1);
                 a.card_pinned = true;
@@ -688,28 +688,28 @@ pub fn run(out: PathBuf) {
             })
         }));
         let o = out.clone();
-        at(700, Box::new(move || with_app(|a| if let Some(p) = &a.pill { grab(p.window(), &o, "12-card-red-pinned.png") })));
-        at(100, Box::new(|| with_app(|a| { a.card_pinned = false; a.memory.look = Default::default(); a.live(1, if crate::i18n::is_en() { "Playing: jazz" } else { "Включаю: джаз" }); })));
+        at(700, Box::new(move || with_app(move |a| if let Some(p) = &a.pill { grab(p.window(), &o, "12-card-red-pinned.png") })));
+        at(100, Box::new(|| with_app(move |a| { a.card_pinned = false; a.memory.look = Default::default(); a.live(1, if crate::i18n::is_en() { "Playing: jazz" } else { "Включаю: джаз" }); })));
         let o = out.clone();
-        at(700, Box::new(move || with_app(|a| if let Some(p) = &a.pill { grab(p.window(), &o, "12-card-done.png") })));
-        at(100, Box::new(|| with_app(|a| { a.live(3, "Фотосинтез — это процесс, при котором растения превращают свет, воду и углекислый газ в сахар и кислород. Он идёт в хлоропластах: хлорофилл ловит свет, вода расщепляется, выделяется кислород, а энергия идёт на сборку глюкозы. Без него не было бы ни кислорода, ни еды для большинства живых существ, и вся пищевая цепочка остановилась бы."); })));
+        at(700, Box::new(move || with_app(move |a| if let Some(p) = &a.pill { grab(p.window(), &o, "12-card-done.png") })));
+        at(100, Box::new(|| with_app(move |a| { a.live(3, "Фотосинтез — это процесс, при котором растения превращают свет, воду и углекислый газ в сахар и кислород. Он идёт в хлоропластах: хлорофилл ловит свет, вода расщепляется, выделяется кислород, а энергия идёт на сборку глюкозы. Без него не было бы ни кислорода, ни еды для большинства живых существ, и вся пищевая цепочка остановилась бы."); })));
         let o = out.clone();
-        at(700, Box::new(move || with_app(|a| if let Some(p) = &a.pill { grab(p.window(), &o, "12-card-long.png") })));
-        at(100, Box::new(|| with_app(|a| { a.card_with_buttons(3, "Закрыть Discord?", "Да", "Нет", super::CardButtons::None); })));
+        at(700, Box::new(move || with_app(move |a| if let Some(p) = &a.pill { grab(p.window(), &o, "12-card-long.png") })));
+        at(100, Box::new(|| with_app(move |a| { a.card_with_buttons(3, "Закрыть Discord?", "Да", "Нет", super::CardButtons::None); })));
         let o = out.clone();
-        at(700, Box::new(move || with_app(|a| if let Some(p) = &a.pill { grab(p.window(), &o, "12-card-ask.png") })));
-        at(100, Box::new(|| with_app(|a| { a.live(2, "Не нашёл такую кнопку — скажи иначе"); })));
+        at(700, Box::new(move || with_app(move |a| if let Some(p) = &a.pill { grab(p.window(), &o, "12-card-ask.png") })));
+        at(100, Box::new(|| with_app(move |a| { a.live(2, "Не нашёл такую кнопку — скажи иначе"); })));
         let o = out.clone();
-        at(700, Box::new(move || with_app(|a| if let Some(p) = &a.pill { grab(p.window(), &o, "12-card-problem.png") })));
-        at(100, Box::new(|| with_app(|a| { a.cfg.theme = "light".into(); a.apply_theme(); a.live(3, "До конца урока 12 минут"); })));
+        at(700, Box::new(move || with_app(move |a| if let Some(p) = &a.pill { grab(p.window(), &o, "12-card-problem.png") })));
+        at(100, Box::new(|| with_app(move |a| { a.cfg.theme = "light".into(); a.apply_theme(); a.live(3, "До конца урока 12 минут"); })));
         let o = out.clone();
-        at(700, Box::new(move || with_app(|a| if let Some(p) = &a.pill { grab(p.window(), &o, "12-card-light.png") })));
-        at(100, Box::new(|| with_app(|a| { a.cfg.theme = "dark".into(); a.apply_theme(); a.cfg.overlay_mode = true; a.live(3, "Б) 1812 год"); })));
+        at(700, Box::new(move || with_app(move |a| if let Some(p) = &a.pill { grab(p.window(), &o, "12-card-light.png") })));
+        at(100, Box::new(|| with_app(move |a| { a.cfg.theme = "dark".into(); a.apply_theme(); a.cfg.overlay_mode = true; a.live(3, "Б) 1812 год"); })));
         let o = out.clone();
-        at(700, Box::new(move || with_app(|a| if let Some(p) = &a.pill { grab(p.window(), &o, "12-card-plain.png") })));
-        at(100, Box::new(|| with_app(|a| a.cfg.overlay_mode = false)));
+        at(700, Box::new(move || with_app(move |a| if let Some(p) = &a.pill { grab(p.window(), &o, "12-card-plain.png") })));
+        at(100, Box::new(|| with_app(move |a| a.cfg.overlay_mode = false)));
         at(100, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.card_pinned = false;
                 a.memory.look = Default::default();
                 a.memory.look.place = (0, 1);
@@ -724,9 +724,9 @@ pub fn run(out: PathBuf) {
             })
         }));
         let o = out.clone();
-        at(1800, Box::new(move || with_app(|a| if let Some(w) = &a.ink_win { grab(w.window(), &o, "12-ink.png") })));
+        at(1800, Box::new(move || with_app(move |a| if let Some(w) = &a.ink_win { grab(w.window(), &o, "12-ink.png") })));
         at(100, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.ink.clear();
                 a.ink_show();
                 a.task_lines = vec!["Задача: сделай сайт-визитку".into(), "Посмотрю, что в папке.".into(), "→ Создаёт index.html".into(), "⚠ Разреши в окне Claude Code: Создаёт index.html".into()];
@@ -736,7 +736,7 @@ pub fn run(out: PathBuf) {
         }));
         let o = out.clone();
         at(700, Box::new(move || {
-            with_app(|a| {
+            with_app(move |a| {
                 if let Some(w) = &a.task_win {
                     grab(w.window(), &o, "12-task.png");
                     let _ = w.hide();
@@ -803,7 +803,7 @@ pub fn run(out: PathBuf) {
         }));
         at(500, Box::new(|| {}));
         at(200, Box::new(|| {
-            with_app(|a| {
+            with_app(move |a| {
                 a.open_settings();
             })
         }));

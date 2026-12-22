@@ -38,7 +38,7 @@ pub(crate) const EXACT: &[(&[&str], Cmd)] = &[
         Cmd::Media(Act::Next),
     ),
     (
-        &["предыдущий трек", "предыдущая песня", "прошлая песня", "прошлый трек", "предыдущее видео", "верни песню", "назад трек", "предыдущую песню", "включи предыдущую"],
+        &["предыдущий трек", "предыдущая песня", "прошлая песня", "прошлый трек", "предыдущее видео", "верни песню", "назад трек", "предыдущую песню", "включи предыдущую", "предыдущий", "предыдущая", "верни прошлую песню", "верни предыдущую", "включи прошлую песню"],
         Cmd::Media(Act::Prev),
     ),
     (
@@ -76,16 +76,15 @@ pub(crate) const EXACT: &[(&[&str], Cmd)] = &[
     (&["громкость на минимум", "минимальная громкость"], Cmd::Volume { set: Some(5), by: 0 }),
     (&["какая громкость", "сколько громкость", "какая сейчас громкость", "громкость"], Cmd::Volume { set: None, by: 0 }),
     // video players (YouTube and most others): the keys go to the window in front
-    (&["перемотай вперед", "мотни вперед", "промотай вперед", "вперед на 10 секунд", "перемотай"], Cmd::Media(Act::SeekBy(10))),
+    (&["перемотай вперед", "мотни вперед", "промотай вперед", "вперед на 10 секунд", "перемотай", "промотай"], Cmd::Media(Act::SeekBy(10))),
     (&["перемотай назад", "мотни назад", "промотай назад", "назад на 10 секунд", "отмотай назад", "отмотай"], Cmd::Media(Act::SeekBy(-10))),
     (&["в начало", "с начала", "сначала", "включи сначала", "перемотай в начало", "заново", "включи заново", "с самого начала"], Cmd::Media(Act::SeekTo(0))),
-    (&["видео на весь экран", "разверни видео", "полноэкранное видео", "сверни видео", "выйди из полного экрана"], Cmd::Keys(&[0x46], 1)),
     (&["субтитры", "включи субтитры", "выключи субтитры", "убери субтитры"], Cmd::Keys(&[0x43], 1)),
     (&["быстрее", "ускорь видео", "ускорь", "побыстрее"], Cmd::Keys(&[VK_SHIFT, 0xBE], 1)),
     (&["медленнее", "замедли видео", "замедли", "помедленнее"], Cmd::Keys(&[VK_SHIFT, 0xBC], 1)),
     // ---- windows ----
     (&["сверни окно", "сверни это", "сверни", "спрячь окно", "сверни программу", "убери окно"], Cmd::Minimize),
-    (&["разверни окно", "разверни", "на весь экран", "разверни на весь экран", "увеличь окно", "окно на весь экран"], Cmd::Maximize),
+    (&["разверни окно", "разверни", "увеличь окно", "разверни окно на весь экран", "окно на весь экран"], Cmd::Maximize),
     (&["восстанови окно", "сделай окно меньше", "уменьши окно"], Cmd::Keys(&[VK_WIN, 0x28], 1)),
     (&["окно влево", "прикрепи влево", "сдвинь окно влево", "окно налево", "окно в левую половину"], Cmd::Keys(&[VK_WIN, 0x25], 1)),
     (&["окно вправо", "прикрепи вправо", "сдвинь окно вправо", "окно направо", "окно в правую половину"], Cmd::Keys(&[VK_WIN, 0x27], 1)),
@@ -122,14 +121,14 @@ pub(crate) const EXACT: &[(&[&str], Cmd)] = &[
     (&["найди на странице", "поиск по странице", "поиск на странице"], Cmd::Keys(&[VK_CTRL, 0x46], 1)),
     (&["распечатай", "печать", "напечатай страницу", "распечатать"], Cmd::Keys(&[VK_CTRL, 0x50], 1)),
     (&["инструменты разработчика", "консоль разработчика", "открой консоль браузера"], Cmd::Keys(&[0x7B], 1)),
-    (&["полный экран", "полноэкранный режим", "выйди из полноэкранного режима"], Cmd::Keys(&[0x7A], 1)),
+    (&["браузер на весь экран", "нажми f11"], Cmd::Keys(&[0x7A], 1)),
     // ---- scrolling ----
     (&["прокрути вниз", "листай вниз", "вниз", "пролистай вниз", "полистай вниз", "ниже", "прокрути ниже", "листай дальше", "дальше", "листай", "прокрути", "пролистай", "еще ниже"], Cmd::Scroll(-6)),
     (&["прокрути вверх", "листай вверх", "вверх", "пролистай вверх", "полистай вверх", "выше", "прокрути выше", "еще выше"], Cmd::Scroll(6)),
     (&["страница вниз", "на страницу вниз"], Cmd::Keys(&[0x22], 1)),
     (&["страница вверх", "на страницу вверх"], Cmd::Keys(&[0x21], 1)),
-    (&["в начало", "в самый верх", "наверх", "в самое начало", "прокрути в начало", "в начало страницы"], Cmd::Keys(&[VK_CTRL, 0x24], 1)),
-    (&["в конец", "в самый низ", "вниз до конца", "в самый конец", "прокрути в конец", "в конец страницы"], Cmd::Keys(&[VK_CTRL, 0x23], 1)),
+    (&["в начало", "в самый верх", "наверх", "в самое начало", "прокрути в начало", "в начало страницы", "наверх страницы", "вверх страницы", "в самый верх страницы", "вернись наверх"], Cmd::Keys(&[VK_CTRL, 0x24], 1)),
+    (&["в конец", "в самый низ", "вниз до конца", "в самый конец", "прокрути в конец", "в конец страницы", "вниз страницы", "в самый низ страницы", "в самый конец страницы"], Cmd::Keys(&[VK_CTRL, 0x23], 1)),
     // ---- text ----
     (&["скопируй", "копировать", "скопируй это", "скопируй текст", "копируй"], Cmd::Keys(&[VK_CTRL, 0x43], 1)),
     (&["вставь", "вставить", "вставь текст", "вставь это"], Cmd::Keys(&[VK_CTRL, 0x56], 1)),
@@ -225,7 +224,7 @@ pub(crate) const EXACT: &[(&[&str], Cmd)] = &[
     (&["назад на 30 секунд", "отмотай на полминуты"], Cmd::Media(Act::SeekBy(-30))),
     (&["вперед на минуту", "перемотай на минуту", "мотни на минуту"], Cmd::Media(Act::SeekBy(60))),
     (&["назад на минуту", "отмотай на минуту"], Cmd::Media(Act::SeekBy(-60))),
-    (&["пропусти рекламу", "пропусти интро", "пропусти заставку", "мотни заставку"], Cmd::Media(Act::SeekBy(85))),
+    (&["пропусти рекламу", "пропусти интро", "пропусти заставку", "мотни заставку", "пропустить рекламу", "скипни рекламу", "убери рекламу", "пропусти титры"], Cmd::Skip),
     (&["режим кинотеатра", "кинотеатр", "широкий режим"], Cmd::Keys(&[0x54], 1)),
     (&["мини плеер", "миниплеер", "маленький плеер"], Cmd::Keys(&[0x49], 1)),
     (&["следующее видео на ютубе", "следующий ролик на ютубе"], Cmd::Keys(&[VK_SHIFT, 0x4E], 1)),
@@ -433,7 +432,7 @@ pub(crate) const SITES: &[(&[&str], &str)] = &[
     (&["яндекс музыку"], "https://music.yandex.ru"),
     (&["яндекс диск"], "https://disk.yandex.ru"),
     (&["мейл ру", "майл ру", "мэйл ру"], "https://mail.ru"),
-    (&["вконтакте", "вк", "контакт"], "https://vk.com"),
+    (&["вконтакте", "вк", "контакт", "вэка", "вкашку", "вэкашку", "вэ ка"], "https://vk.com"),
     (&["вк музыку", "музыку вк"], "https://vk.com/audio"),
     (&["одноклассники"], "https://ok.ru"),
     (&["инстаграм", "инсту", "instagram", "инсташ"], "https://www.instagram.com"),
@@ -667,6 +666,148 @@ pub fn duration(text: &str) -> Option<u64> {
     (any && secs > 0 && secs <= 24 * 3600).then_some(secs)
 }
 
+/// "напомни завтра в девять позвонить маме", "разбуди в пол восьмого", "утром в восемь напомни про врача"
+/// → in how many seconds, and what to remind of.
+pub fn reminder(t: &str, now: chrono::NaiveDateTime) -> Option<(u64, String)> {
+    let words: Vec<&str> = t.split(' ').filter(|w| !w.is_empty()).collect();
+    let at = words.iter().position(|w| ["напомни", "напомнить", "напомнишь", "разбуди", "разбудишь", "разбудить", "будильник"].contains(w))?;
+    if at > 5 || words.len() > 20 {
+        return None;
+    }
+    let wake = !words[at].starts_with("напомн");
+    // the time: the longest run of words that reads as one
+    let (from, to, secs) = (0..words.len()).flat_map(|i| (i + 1..=words.len().min(i + 8)).map(move |j| (i, j))).filter_map(|(i, j)| clock(&words[i..j], wake, now).map(|s| (i, j, s))).max_by_key(|(i, j, _)| (j - i, usize::MAX - i))?;
+    if (from..to).contains(&at) {
+        return None;
+    }
+    let rest: Vec<&str> = words.iter().enumerate().filter(|(i, w)| !(from..to).contains(i) && *i != at && !(["мне", "меня", "пожалуйста", "поставь", "заведи", "включи", "на"].contains(w) && *i <= at + 2)).map(|(_, w)| *w).collect();
+    let label = rest.join(" ");
+    let label = [" а то ", " потому что "].iter().find_map(|p| label.split_once(p)).map_or(label.clone(), |(a, _)| a.to_string());
+    let label = ["что нужно ", "что надо ", "чтобы я ", "что ", "чтобы "].iter().find_map(|p| label.strip_prefix(p)).unwrap_or(&label).to_string();
+    // a wake-up needs no words: something else was said
+    (!wake || label.is_empty()).then_some((secs, label))
+}
+
+/// "убери напоминание про маму", "про врача напоминание отмени" → what it was of.
+pub fn reminder_off(t: &str) -> Option<String> {
+    let words: Vec<&str> = t.split(' ').collect();
+    let off = ["отмени", "убери", "удали", "сотри", "сними"];
+    if words.len() > 10 || !words.iter().any(|w| ["напоминание", "напоминалку"].contains(w)) || !words.iter().any(|w| off.contains(w)) {
+        return None;
+    }
+    let k = words.iter().position(|w| ["про", "о", "об"].contains(w))?;
+    let of: Vec<&str> = words[k + 1..].iter().take_while(|w| !off.contains(w) && !["напоминание", "напоминалку", "я", "уже", "а", "потому"].contains(w)).copied().collect();
+    (!of.is_empty()).then(|| of.join(" "))
+}
+
+/// Which of the labels is meant: the same words, whatever their endings ("маму" for "позвонить маме").
+pub fn same_thing(of: &str, label: &str) -> bool {
+    let stem = |w: &str| w.chars().take(w.chars().count().saturating_sub(if w.chars().count() > 4 { 2 } else { 1 }).max(3)).collect::<String>();
+    let have: Vec<String> = label.split(' ').map(|w| stem(&w.to_lowercase())).collect();
+    of.split(' ').filter(|w| w.chars().count() >= 3).any(|w| have.contains(&stem(&w.to_lowercase())))
+}
+
+/// "завтра в 9", "в 7 30", "утром в восемь", "в пол восьмого", "без четверти девять" → seconds from now.
+fn clock(words: &[&str], wake: bool, now: chrono::NaiveDateTime) -> Option<u64> {
+    const PARTS: [(&str, u64); 8] = [("утром", 9), ("утра", 9), ("днем", 13), ("дня", 13), ("вечером", 19), ("вечера", 19), ("ночью", 0), ("ночи", 0)];
+    const OF: [&str; 12] = ["первого", "второго", "третьего", "четвертого", "пятого", "шестого", "седьмого", "восьмого", "девятого", "десятого", "одиннадцатого", "двенадцатого"];
+    // "восьмова": written as it is heard
+    let half_of = |w: &str| OF.iter().position(|o| *o == w).or_else(|| (w.chars().count() >= 6).then(|| OF.iter().position(|o| crate::quick::distance(o, w) <= 2)).flatten()).map(|i| (i as u64, 30));
+    let (mut day, mut part, mut time, mut to) = (None, None, None::<(u64, u64)>, false);
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i];
+        let rest = &words[i + 1..];
+        if let Some(d) = ["сегодня", "завтра", "послезавтра"].iter().position(|x| *x == w) {
+            if day.replace(d as i64).is_some() {
+                return None;
+            }
+        } else if let Some((_, h)) = PARTS.iter().find(|(x, _)| *x == w) {
+            if part.replace(*h).is_some() {
+                return None;
+            }
+        } else if ["в", "к", "на"].contains(&w) && !to && time.is_none() {
+            to = true;
+        } else if time.is_some() {
+            return None;
+        } else if w == "полдень" {
+            time = Some((12, 0));
+        } else if w == "полночь" {
+            time = Some((0, 0));
+            part = Some(0);
+        } else if ["пол", "половине", "половину"].contains(&w) {
+            time = Some(rest.first().and_then(|x| half_of(x))?);
+            i += 1;
+        } else if let Some(h) = w.strip_prefix("пол").and_then(half_of) {
+            time = Some(h);
+        } else if w == "без" {
+            let (m, used) = if rest.first() == Some(&"четверти") { (15, 1) } else {
+                const LESS: [(&str, u64); 5] = [("пяти", 5), ("десяти", 10), ("пятнадцати", 15), ("двадцати", 20), ("двадцати пяти", 25)];
+                let m = LESS.iter().find(|(x, _)| rest.first() == Some(x)).map(|(_, m)| *m)?;
+                (m, 1)
+            };
+            let used = used + rest.get(used).is_some_and(|x| x.starts_with("минут")) as usize;
+            let (h, more) = number(&rest[used..])?;
+            if h == 0 || h > 24 {
+                return None;
+            }
+            time = Some((h - 1, 60 - m));
+            i += used + more;
+        } else {
+            // "7:30", "7 30", "семь тридцать", "7 часов 30 минут", "час"
+            let (h, m, used) = if let Some((h, m)) = w.split_once(':') {
+                (h.parse().ok()?, m.parse().ok()?, 1)
+            } else if w == "час" {
+                (1, 0, 1)
+            } else {
+                let (h, mut used) = if let Some(h) = unit(w) { (h, 1) } else { number(&words[i..])? };
+                used += words.get(i + used).is_some_and(|x| x.starts_with("час")) as usize;
+                match words.get(i + used..).and_then(|r| number(r)) {
+                    Some((m, more)) if m < 60 && (m >= 10 || words[i + used].len() == 2 || words.get(i + used + more).is_some_and(|x| x.starts_with("мин"))) => {
+                        let more = more + words.get(i + used + more).is_some_and(|x| x.starts_with("мин")) as usize;
+                        (h, m, used + more)
+                    }
+                    _ => (h, 0, used),
+                }
+            };
+            // a number alone is not a time: "напомни купить 5 яблок"
+            if h > 24 || m > 59 || (!to && part.is_none() && !w.contains(':')) {
+                return None;
+            }
+            time = Some((h % 24, m));
+            i += used - 1;
+        }
+        i += 1;
+    }
+    let (h, m) = match (time, part) {
+        (Some(t), _) => t,
+        // "завтра утром": no hour said
+        (None, Some(p)) if day.is_some() && !to => (if p == 0 { 23 } else { p }, 0),
+        _ => return None,
+    };
+    if to && time.is_none() {
+        return None;
+    }
+    let today = now.date();
+    let make = |d: i64, h: u64| Some((today + chrono::Duration::days(d)).and_hms_opt(h as u32, m as u32, 0)?);
+    let when = match part {
+        Some(13 | 19) if h < 12 => vec![h + 12],
+        Some(0) if h == 12 => vec![0],
+        Some(_) => vec![h],
+        // no "утра" or "вечера": the next such hour; a wake-up is in the morning, "завтра в три" is not
+        None if h >= 12 || h == 0 => vec![h],
+        None if wake && h >= 4 => vec![h],
+        None if day.is_some() => vec![if h < 7 && !wake { h + 12 } else { h }],
+        None => vec![h, h + 12],
+    };
+    let days: Vec<i64> = match day {
+        Some(d) => vec![d],
+        None => vec![0, 1],
+    };
+    let left = days.iter().flat_map(|d| when.iter().map(move |h| (*d, *h))).filter_map(|(d, h)| make(d, h)).map(|x| (x - now).num_seconds()).find(|s| *s > 0)?;
+    Some(left as u64)
+}
+
 pub fn say_duration(secs: u64) -> String {
     let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60);
     let mut parts = Vec::new();
@@ -809,6 +950,41 @@ mod tests {
         assert_eq!(n("две тысячи двадцать шесть"), Some(2026));
         assert_eq!(n("пятнадцать два"), Some(15));
         assert_eq!(n("раз"), None);
+    }
+
+    #[test]
+    fn which_reminder() {
+        assert_eq!(reminder_off("про маму напоминание убери я ей уже набрал").as_deref(), Some("маму"));
+        assert_eq!(reminder_off("отмени напоминание про врача").as_deref(), Some("врача"));
+        assert_eq!(reminder_off("отмени напоминание"), None);
+        assert!(same_thing("маму", "позвонить маме") && same_thing("врача", "сходить к врачу") && !same_thing("маму", "про врача"));
+    }
+
+    #[test]
+    fn by_the_clock() {
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap().and_hms_opt(22, 0, 0).unwrap();
+        let at = |t: &str| reminder(t, now).map(|(s, l)| ((now + chrono::Duration::seconds(s as i64)).format("%d %H:%M").to_string(), l));
+        for (said, when, what) in [
+            ("завтра в девять напомни маме набрать", "23 09:00", "маме набрать"),
+            ("разбуди меня в пол восьмова", "23 07:30", ""),
+            ("разбуди в 7:30", "23 07:30", ""),
+            ("разбуди в семь тридцать", "23 07:30", ""),
+            ("утром в восемь напомни про врача", "23 08:00", "про врача"),
+            ("напомни завтра в 8 утра про врача", "23 08:00", "про врача"),
+            ("напомни мне в одиннадцать лечь спать", "22 23:00", "лечь спать"),
+            ("поставь будильник на 6 часов 45 минут", "23 06:45", ""),
+            ("напомни послезавтра вечером позвонить бабушке", "24 19:00", "позвонить бабушке"),
+            ("напомни завтра в три забрать посылку", "23 15:00", "забрать посылку"),
+            ("напомни без четверти одиннадцать про пирог", "22 22:45", "про пирог"),
+            ("разбуди в полседьмого", "23 06:30", ""),
+            ("напомни завтра в 10 00 про зубного в 11", "23 10:00", "про зубного в 11"),
+            ("напомни завтра в 9 05 про врача", "23 09:05", "про врача"),
+        ] {
+            assert_eq!(at(said), Some((when.into(), what.into())), "{said}");
+        }
+        for said in ["напомни купить 5 яблок", "напомни через 10 минут выключить чайник", "напомни как зовут этого актера", "что было вчера в девять", "разбуди соседа в семь"] {
+            assert_eq!(at(said), None, "{said}");
+        }
     }
 
     #[test]

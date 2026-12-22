@@ -203,10 +203,11 @@ mod imp {
         }
     }
 
-    /// Frees the memory now (a game started).
+    /// Frees the memory now (a game started). On a thread of its own: a phrase may still be being
+    /// recognized, and the window must not wait for it.
     #[allow(dead_code)]
     pub fn unload() {
-        *MODEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        std::thread::spawn(|| *MODEL.lock().unwrap_or_else(|e| e.into_inner()) = None);
     }
 }
 

@@ -6,6 +6,32 @@ use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
+/// The computer's own disks: letter, free and whole size in GB.
+pub fn free_space() -> Vec<(String, u64, u64)> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalDrives() -> u32;
+        fn GetDriveTypeW(root: *const u16) -> u32;
+        fn GetDiskFreeSpaceExW(root: *const u16, free: *mut u64, all: *mut u64, any: *mut u64) -> i32;
+    }
+    let have = unsafe { GetLogicalDrives() };
+    (0..26u32)
+        .filter(|i| have & (1 << i) != 0)
+        .filter_map(|i| {
+            let letter = (b'A' + i as u8) as char;
+            let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+            let (mut free, mut all) = (0u64, 0u64);
+            // 3: a fixed disk
+            unsafe {
+                if GetDriveTypeW(root.as_ptr()) != 3 || GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut all, std::ptr::null_mut()) == 0 {
+                    return None;
+                }
+            }
+            Some((format!("{letter}:"), free >> 30, all >> 30))
+        })
+        .collect()
+}
+
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsIconic, IsWindowVisible, ShowWindow, SW_RESTORE};
 
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -89,6 +115,11 @@ pub fn stop_watch_output() {
 
 /// The speakers played something within the last `ms` (music, a video): the microphone hears it too.
 pub fn output_recent(ms: u64) -> bool {
+    // the checks say themselves when something plays: what the user listens to meanwhile is not theirs
+    if cfg!(feature = "lab") {
+        #[cfg(feature = "lab")]
+        return crate::lab::PLAYING.load(std::sync::atomic::Ordering::SeqCst);
+    }
     let at = SOUND_AT.load(std::sync::atomic::Ordering::Relaxed);
     at != 0 && now_ms().saturating_sub(at) < ms
 }
@@ -168,6 +199,9 @@ pub fn windows() -> Vec<(isize, String, String)> {
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut _ as isize));
     }
+    // the checks see only their own windows: "закрой браузер" must not find the user's
+    #[cfg(feature = "lab")]
+    found.retain(|h| !crate::lab::strange(h.0 as isize));
     found
         .into_iter()
         .map(|h| {

@@ -24,12 +24,20 @@ mod claudewatch;
 mod ink;
 mod memory;
 mod files;
+mod flow;
 mod study;
 mod media;
+mod name;
+mod proof;
+mod quick;
+mod tabs;
 mod local_stt;
 
 #[cfg(debug_assertions)]
 mod demo;
+mod echo;
+#[cfg(feature = "lab")]
+mod lab;
 
 use config::{Config, Hotkeys, Provider, Rect, ACCENTS, HK_ASK, HK_CHAT, HK_NOTE, HK_RETRY, HK_SHOT, HK_SMART, HK_VOICE, SHOT_MODES};
 use global_hotkey::hotkey::HotKey;
@@ -206,6 +214,25 @@ enum CardButtons {
     Chain,
 }
 
+/// A request of several parts, each planned by what the screen shows after the one before.
+#[derive(Clone)]
+struct Goal {
+    said: String,
+    /// done and seen to have worked, in words
+    done: Vec<String>,
+    rounds: u32,
+    since: Instant,
+    /// the AI asked to see the screen after these steps
+    more: bool,
+    /// what was tried at what screen: the same again means going in circles
+    tried: Vec<u64>,
+    /// a text written and not sent yet: false, a message to somebody
+    wrote: Option<bool>,
+}
+
+const GOAL_ROUNDS: u32 = 8;
+const GOAL_SECS: u64 = 150;
+
 struct App {
     ui: slint::Weak<MainWindow>,
     cfg: Config,
@@ -316,6 +343,27 @@ struct App {
     /// the mascot was last needed then (heard, worked, answered): it hides a while after
     mascot_seen: Instant,
     mascot_timer: Timer,
+    mascot_steps: u32,
+    /// watches over the rules of `flow` while anything is going on or shown
+    guard_timer: Timer,
+    /// the voice key is up by Windows' word, but its release has not come: since when
+    key_up: Option<Instant>,
+    /// "Думаю…" is on the card: since when nothing new was heard of the work
+    work_since: Option<Instant>,
+    /// something of ours stays covered however often it is raised: then raised less often
+    raise_tries: u32,
+    /// the card on the screen tells of the background task, not of the last phrase
+    card_task: bool,
+    /// a request being thought over when the key was pressed: its voice_id and its card
+    interrupted: Option<(u64, String)>,
+    /// another program puts its window over ours again and again: since the last time, looked at more often
+    contested: Option<Instant>,
+    /// counts the phrases said to the assistant; the one the drawings and the numbers came from
+    phrase: u64,
+    ink_by: u64,
+    labels_by: u64,
+    /// about the last recording: was there a voice in it, how long the key was held (ms)
+    rec_note: (bool, u64),
     /// the newest drawing has room for the mascot by it; it is new: drawn stroke by stroke
     ink_guide: bool,
     ink_fresh: bool,
@@ -324,7 +372,6 @@ struct App {
     /// how many letters were typed by voice last, and when: "сотри" takes them back
     last_typed: Option<(usize, Instant)>,
     /// a button's place is being looked up again before the next step presses it
-    refreshing: bool,
     /// asked "да или нет?" about this command (what was said, when)
     confirm: Option<(command::Cmd, String, Instant)>,
     /// what the two buttons on the card do now
@@ -333,18 +380,29 @@ struct App {
     ear_busy: Option<Instant>,
     /// the chain of actions under way: its number (a stop or a new request makes the old timers idle)
     chain_id: u64,
+    /// a request carried out part by part: the AI looks at the screen after each
+    goal: Option<Goal>,
+    /// the steps left for after the "да", and whether it was said for the step to come
+    after_yes: Vec<command::Cmd>,
+    sure: usize,
+    /// what the last step says once it is seen to have worked
+    note: Option<String>,
     /// the chain is one ready phrase: an unknown program then goes to the AI
     chain_list: bool,
     /// a chain stopped because the user took the mouse: what is left of it
     chain_paused: Option<(Vec<command::Cmd>, String)>,
     /// "не то": what was asked and done, until the user says what was meant
     correcting: Option<(String, Instant)>,
+    /// the last phrase came with the key held: surely said to the assistant
+    voice_by_key: bool,
     /// what the voice did last ("повтори")
     /// the last voice commands and when: "ещё / повтори" repeats them only for a while
     last_cmds: Vec<command::Cmd>,
     last_cmds_at: Option<Instant>,
     /// running timers: id, when it rings, what to remind of
     timers: Vec<(u64, Instant, String)>,
+    /// what a timer does when it rings, by its number
+    later: std::collections::HashMap<u64, Vec<command::Cmd>>,
     timer_seq: u64,
     /// numbers on the clickable things of a window (and when they were put up)
     labels: Option<(Vec<screen::Elem>, Instant)>,
@@ -365,6 +423,7 @@ struct App {
     ink_win: Option<InkOverlay>,
     /// a cross in the corner of every drawing
     ink_closes: Vec<InkClose>,
+    ink_clear: Option<InkClear>,
     ink_seq: u64,
     /// the last ring: where "нажми туда" clicks, and what is there
     mark_at: Option<(i32, i32, String)>,
@@ -400,14 +459,23 @@ thread_local! {
     static APP: RefCell<Option<Rc<RefCell<App>>>> = const { RefCell::new(None) };
 }
 
-fn with_app(f: impl FnOnce(&mut App)) {
+fn with_app(f: impl FnOnce(&mut App) + 'static) {
     let rc = APP.with(|a| a.borrow().clone());
     if let Some(rc) = rc {
         match rc.try_borrow_mut() {
             Ok(mut app) => f(&mut app),
-            Err(_) => log_err("re-entrant access to app state ignored"),
+            // busy with something that runs Windows' own loop inside: a moment later, never dropped —
+            // the result of a phrase used to disappear here, and "Думаю…" stayed for ever
+            Err(_) => Timer::single_shot(Duration::from_millis(20), move || with_app(f)),
         }
     }
+}
+
+/// The same, when the answer is needed at once: None while the app is busy.
+fn ask_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
+    let rc = APP.with(|a| a.borrow().clone())?;
+    let mut app = rc.try_borrow_mut().ok()?;
+    Some(f(&mut app))
 }
 
 fn record_turn(chat: &mut Vec<Turn>, q: &str, a: &str) {
@@ -754,7 +822,7 @@ impl App {
         }
         let _ = ui.show();
         if !self.tick_timer.running() {
-            self.tick_timer.start(TimerMode::Repeated, Duration::from_millis(120), || with_app(|a| a.tick()));
+            self.tick_timer.start(TimerMode::Repeated, Duration::from_millis(120), || with_app(move |a| a.tick()));
         }
         self.apply_window_mode(overlay);
         self.apply_alpha();
@@ -768,7 +836,7 @@ impl App {
                 // be rescaled. Keep the window invisible and place it a moment later.
                 self.placed = true;
                 ui.set_win_opacity(0.0);
-                Timer::single_shot(Duration::from_millis(80), || with_app(|a| a.place_window()));
+                Timer::single_shot(Duration::from_millis(80), || with_app(move |a| a.place_window()));
             }
         } else if mode_changed || overlay {
             self.place_window();
@@ -783,7 +851,7 @@ impl App {
             self.auto_hide = None;
             self.force_focus();
             for ms in [40u64, 250, 600] {
-                Timer::single_shot(Duration::from_millis(ms), || with_app(|a| a.force_focus_if_lost()));
+                Timer::single_shot(Duration::from_millis(ms), || with_app(move |a| a.force_focus_if_lost()));
             }
         }
     }
@@ -921,7 +989,7 @@ impl App {
         self.save_gen += 1;
         let gen = self.save_gen;
         Timer::single_shot(Duration::from_millis(400), move || {
-            with_app(|a| {
+            with_app(move |a| {
                 if a.save_gen == gen {
                     a.save_now();
                 }
@@ -1075,7 +1143,7 @@ impl App {
     /// While the app only waits for a hotkey, hand its memory back to Windows.
     fn trim_memory_soon() {
         Timer::single_shot(Duration::from_secs(3), || {
-            with_app(|a| {
+            with_app(move |a| {
                 if !a.visible && a.voice.is_none() {
                     native::trim_memory();
                 }
@@ -1167,7 +1235,7 @@ impl App {
         let gen = self.toast_gen;
         self.ui().set_toast_text(text.into());
         Timer::single_shot(TOAST_TIME, move || {
-            with_app(|a| {
+            with_app(move |a| {
                 if a.toast_gen == gen {
                     a.ui().set_toast_text("".into());
                 }
@@ -1363,7 +1431,7 @@ impl App {
         let gen = self.copied_gen;
         self.ui().set_copied(i);
         Timer::single_shot(Duration::from_millis(1400), move || {
-            with_app(|a| {
+            with_app(move |a| {
                 if a.copied_gen == gen {
                     a.ui().set_copied(-1);
                 }
@@ -1464,7 +1532,7 @@ impl App {
         ui.set_uninstall_left(5);
         ui.set_uninstall_open(true);
         self.uninstall_timer.start(TimerMode::Repeated, Duration::from_secs(1), || {
-            with_app(|a| {
+            with_app(move |a| {
                 a.uninstall_left = a.uninstall_left.saturating_sub(1);
                 a.ui().set_uninstall_left(a.uninstall_left as i32);
                 if a.uninstall_left == 0 {
@@ -1563,7 +1631,7 @@ impl App {
             let picked = native::pick_paths(folder, owner);
             let _ = slint::invoke_from_event_loop(move || {
                 flag.store(false, Ordering::SeqCst);
-                with_app(|a| a.files_picked(picked));
+                with_app(move |a| a.files_picked(picked));
             });
         });
     }
@@ -1821,7 +1889,7 @@ impl App {
             self.turns.push(turn);
             // only the first time it is drawn
             Timer::single_shot(Duration::from_millis(350), || {
-                with_app(|a| a.turns.iter_mut().for_each(|t| t.fresh = false))
+                with_app(move |a| a.turns.iter_mut().for_each(|t| t.fresh = false))
             });
         }
         if self.turns.len() > 30 {
@@ -1842,10 +1910,10 @@ impl App {
         std::thread::spawn(move || {
             let on_chunk = |t: &str| {
                 let t = t.to_string();
-                let _ = slint::invoke_from_event_loop(move || with_app(|a| a.on_chunk(id, &t)));
+                let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.on_chunk(id, &t)));
             };
             let result = llm::ask(&cfg, &req, &on_chunk, &|| live.load(Ordering::SeqCst) != id);
-            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.on_done(id, req, result, record_q)));
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.on_done(id, req, result, record_q)));
         });
     }
 
@@ -2167,6 +2235,10 @@ impl App {
     // ---------- hotkeys ----------
 
     fn register_hotkeys(&mut self) {
+        // the checks do not take the user's keys
+        if cfg!(feature = "lab") {
+            return;
+        }
         #[cfg(debug_assertions)]
         if std::env::var("NORTEX_NO_HOTKEYS").is_ok() {
             return;
@@ -2244,7 +2316,7 @@ impl App {
         std::thread::spawn(move || {
             let text = clip::grab_selection(wait);
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|a| {
+                with_app(move |a| {
                     if note && text.is_empty() {
                         a.shot_auto = false;
                         a.start_screenshot();
@@ -2270,7 +2342,7 @@ impl App {
         std::thread::spawn(|| {
             let text = clip::grab_selection(SMART_COPY_WAIT);
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|a| {
+                with_app(move |a| {
                     if text.is_empty() {
                         a.shot_auto = true;
                         a.start_screenshot();
@@ -2342,7 +2414,7 @@ impl App {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(140));
             let image = native::capture_cursor_monitor().and_then(|(w, h, px)| clip::encode_rgba(w, h, px));
-            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.finish_overlay_screenshot(image, my)));
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.finish_overlay_screenshot(image, my)));
         });
     }
 
@@ -2379,12 +2451,12 @@ impl App {
             if mode == 0 {
                 // freeze the screen now; the picker shows this picture while the user selects
                 let cap = native::capture_cursor_monitor_rect();
-                let _ = slint::invoke_from_event_loop(move || with_app(|a| a.open_picker(cap, my, was_visible)));
+                let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.open_picker(cap, my, was_visible)));
                 return;
             }
             let raw = if mode == 1 { native::capture_cursor_monitor() } else { clip::snip(&token, my) };
             let image = raw.and_then(|(w, h, px)| clip::prepare_shot(w, h, px));
-            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.finish_screenshot(image, my, was_visible)));
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.finish_screenshot(image, my, was_visible)));
         });
     }
 
@@ -2461,10 +2533,10 @@ impl App {
         win.set_with_panel(self.shot_auto);
         let title = if self.shot_auto { self.win_target.as_ref().map(|(_, t)| short_title(t)).unwrap_or_default() } else { String::new() };
         win.set_window_title(title.into());
-        win.on_whole_window(|| with_app(|a| a.ask_whole_window()));
-        win.on_done(|fx, fy, fw, fh| with_app(|a| a.picker_closed(Some([fx, fy, fw, fh]))));
-        win.on_act(|kind, text, fx, fy, fw, fh| with_app(|a| a.picker_act(kind, text.to_string(), [fx, fy, fw, fh])));
-        win.on_cancelled(|| with_app(|a| a.picker_closed(None)));
+        win.on_whole_window(|| with_app(move |a| a.ask_whole_window()));
+        win.on_done(|fx, fy, fw, fh| with_app(move |a| a.picker_closed(Some([fx, fy, fw, fh]))));
+        win.on_act(|kind, text, fx, fy, fw, fh| with_app(move |a| a.picker_act(kind, text.to_string(), [fx, fy, fw, fh])));
+        win.on_cancelled(|| with_app(move |a| a.picker_closed(None)));
         if let Err(e) = win.show() {
             log_err(&format!("area picker show: {e}"));
             return;
@@ -2503,7 +2575,7 @@ impl App {
                 std::thread::spawn(move || {
                     let (cw, ch, cpx) = clip::crop_rgba(w, h, &px, f);
                     let image = clip::prepare_shot(cw, ch, cpx);
-                    let _ = slint::invoke_from_event_loop(move || with_app(|a| a.finish_screenshot(image, my, was_visible)));
+                    let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.finish_screenshot(image, my, was_visible)));
                 });
             }
             _ => {
@@ -2528,7 +2600,7 @@ impl App {
         self.show_pill(2, &i18n::tr("Читаю окно…"));
         std::thread::spawn(move || {
             let text = wintext::read(h);
-            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.window_text_ready(title, text, my)));
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.window_text_ready(title, text, my)));
         });
     }
 
@@ -2571,17 +2643,17 @@ impl App {
                     // only what is inside the chosen area
                     let elems: Vec<screen::Elem> = elems.into_iter().filter(|e| e.x >= ox && e.y >= oy && e.x < ox + cw as i32 && e.y < oy + ch as i32).collect();
                     let (found, hint) = locate(&cfg, &q, &q, elems, Some(crop));
-                    let _ = slint::invoke_from_event_loop(move || with_app(|a| a.point_found(id, found, hint, &q)));
+                    let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.point_found(id, found, hint, &q)));
                 });
             }
             if kind == 2 {
                 let found = ocr::recognize(cw, ch, &cpx);
                 let shot = if found.is_none() { clip::prepare_shot(cw, ch, cpx) } else { None };
-                let _ = slint::invoke_from_event_loop(move || with_app(|a| a.area_text(found, shot, my)));
+                let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.area_text(found, shot, my)));
                 return;
             }
             let shot = clip::prepare_shot(cw, ch, cpx);
-            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.ask_about_area(kind, text, shot, my)));
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.ask_about_area(kind, text, shot, my)));
         });
     }
 
@@ -2743,6 +2815,13 @@ impl App {
     }
 
     fn voice_begin(&mut self, by_key: bool, command: bool) {
+        // the key pressed while the last phrase is still being worked out: the new one counts
+        if by_key && command && self.voice.as_ref().is_some_and(|v| v.transcribing && v.command) {
+            crate::logging::trace("  новая фраза раньше, чем распозналась прошлая: слушаю новую");
+            self.voice = None;
+            self.ear_busy = None;
+            self.voice_timer.stop();
+        }
         if self.voice.is_some() {
             return;
         }
@@ -2761,6 +2840,8 @@ impl App {
         if command {
             system::load_start_apps();
         }
+        // "Думаю…" on the card: if this turns out to be a slip of the finger, the answer still comes
+        self.interrupted = (self.work_since.is_some() && !self.card_task).then(|| (self.voice_id, self.last_card.0.clone()));
         self.voice_id += 1;
         let selection = Arc::new(Mutex::new(None));
         if popup && by_key && !command {
@@ -2781,7 +2862,9 @@ impl App {
             ui.set_recording(true);
             ui.set_transcribing(false);
         }
-        self.voice_timer.start(TimerMode::Repeated, Duration::from_millis(80), || with_app(|a| a.voice_tick()));
+        self.voice_timer.start(TimerMode::Repeated, Duration::from_millis(80), || with_app(move |a| a.voice_tick()));
+        self.key_up = None;
+        self.guard_start();
         self.voice_tick();
     }
 
@@ -2797,7 +2880,7 @@ impl App {
         let loud = levels.last().copied().unwrap_or(0.0);
         let model = ModelRc::new(VecModel::from(levels));
         if v.popup {
-            self.mascot_apply(2, loud);
+            self.mascot_apply(loud);
         } else {
             let ui = self.ui();
             ui.set_rec_levels(model);
@@ -2815,6 +2898,9 @@ impl App {
             return;
         }
         v.transcribing = true;
+        let held = v.started.elapsed().as_millis() as u64;
+        // from here on: how long the words are being worked out
+        v.started = Instant::now();
         let rec = v.rec.take();
         let (id, popup) = (v.id, v.popup);
         self.drop_escape_key();
@@ -2830,25 +2916,46 @@ impl App {
             let samples = rec.map(|r| r.stop()).unwrap_or_default();
             let (frames, speech, noise, threshold) = voice::speech_stats(&samples);
             log_err(&format!("voice: {frames} frames, {speech} with speech, noise {noise:.0}, threshold {threshold:.0}"));
-            let res = if voice::is_silent(&samples) { Ok(String::new()) } else { voice::transcribe(&cfg, &samples) };
-            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.voice_done(id, res)));
+            let silent = voice::is_silent(&samples);
+            let res = if silent { Ok(String::new()) } else { voice::transcribe(&cfg, &samples) };
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(move |a| {
+                    a.rec_note = (!silent, held);
+                    a.voice_done(id, res)
+                })
+            });
         });
     }
 
     fn voice_done(&mut self, id: u64, res: Result<String, String>) {
-        self.ear_busy = None;
-        let Some(v) = self.voice.take() else { return };
+        let Some(v) = self.voice.take() else {
+            self.ear_busy = None;
+            return;
+        };
         if v.id != id {
             self.voice = Some(v);
             return;
         }
+        self.ear_busy = None;
+        self.interrupted = None;
         self.voice_timer.stop();
         let ui = self.ui();
         ui.set_recording(false);
         ui.set_transcribing(false);
-        // the right Shift held without a word (selecting with the mouse): nothing to say about it
+        let (spoke, held) = std::mem::take(&mut self.rec_note);
         if v.command && matches!(&res, Ok(t) if t.trim().is_empty()) {
-            return self.hide_pill();
+            // the key held for a moment without a word: nothing to say about it. Otherwise it is
+            // told why nothing happens: a voice without words, or no sound at all
+            let why = if spoke {
+                "Не расслышал. Скажи ещё раз"
+            } else if held >= 1500 {
+                "Ничего не слышно. Проверь микрофон"
+            } else {
+                return self.hide_pill();
+            };
+            self.live_heard = None;
+            self.put_card(2, why, "");
+            return self.card_timer(5);
         }
         let text = match res {
             Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
@@ -2863,7 +2970,16 @@ impl App {
             self.focus_input_soon();
             return;
         }
+        // "Закрыть браузер?" and an "Okay." out of the video: no answer, the question goes on waiting
+        if v.command && self.asking() && !command::is_yes(&text) && !command::is_no(&text) && command::is_noise(&text) {
+            crate::logging::trace(&format!("ФРАЗА «{text}» — не ответ, вопрос ещё ждёт"));
+            if v.by_key {
+                self.question_again();
+            }
+            return;
+        }
         self.hide_pill();
+        self.phrase += 1;
         if v.command {
             if let Some(ear) = &mut self.ear {
                 ear.learn_name();
@@ -2871,8 +2987,10 @@ impl App {
             if let Some((cmd, said, at)) = self.confirm.take() {
                 if at.elapsed() < Duration::from_secs(20) {
                     if command::is_yes(&text) {
-                        return self.do_cmd(cmd, &said, false, true);
+                        return self.confirmed(cmd, &said);
                     }
+                    self.after_yes.clear();
+                    self.goal = None;
                     let q = command::confirm_question(&cmd).unwrap_or_default();
                     self.acted(&said, &format!("спросил «{q}», пользователь ответил: «{text}» — значит, имел в виду не это"));
                     // "нет" alone: what then? "нет, уменьши карточку": the rest is the new request
@@ -2886,7 +3004,13 @@ impl App {
                 }
             }
         }
+        // the name said with the key held: not a part of the request
+        let text = match name::find(&text, self.ear.as_ref().map_or("Минти", |e| &e.name), false).filter(|h| v.by_key && h.strong() && !h.rest.is_empty()) {
+            Some(h) if v.command => h.rest,
+            _ => text,
+        };
         let text = if v.command { self.own_words(text) } else { text };
+        self.voice_by_key = v.by_key;
         if v.command && self.chain_words(&text) {
             return;
         }
@@ -2924,7 +3048,7 @@ impl App {
                 m => self.study(text, m),
             };
         }
-        let parsed = v.command.then(|| command::parse_all(&text)).flatten();
+        let parsed = v.command.then(|| command::parse_all(&text).filter(|c| !command::unheard(c)).or_else(|| command::here(&text, &wintext::title(screen::foreground()))).or_else(|| command::parse_all(&text))).flatten();
         if v.command {
             crate::logging::trace("");
             crate::logging::trace(&format!("ФРАЗА «{text}» → {}", parsed.as_ref().map_or("не готовая команда, к нейросети".into(), |c| format!("готовая: {c:?}"))));
@@ -2932,7 +3056,23 @@ impl App {
         match parsed {
             // a bare "следующий / пропусти" with nothing playing: likely the next question of a test or a
             // page — the AI looks at the screen instead of switching a track
-            Some(_) if command::bare_next(&text) && !media::now().is_some_and(|n| n.playing) => return self.ask_to_act(text, false),
+            Some(cmds) if command::bare_next(&text) => {
+                // what went on before is over now, not when the player has answered
+                self.new_chain();
+                screen::CHAIN.store(false, std::sync::atomic::Ordering::SeqCst);
+                let ids = (self.voice_id, self.chain_id);
+                std::thread::spawn(move || {
+                    let plays = media::now().is_some_and(|n| n.playing);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_app(move |a| match (a.voice_id, a.chain_id) == ids {
+                            true if plays => a.run_voice(cmds, &text, true),
+                            true => a.ask_to_act(text, false),
+                            false => {}
+                        })
+                    });
+                });
+                return;
+            }
             Some(cmds) => return self.run_voice(cmds, &text, true),
             None if v.command && !self.ink.is_empty() && command::is_wipe(&text) => return self.do_cmd(command::Cmd::InkClear, &text, true, true),
             None if v.command => return self.ask_to_act(text, false),
@@ -2948,6 +3088,7 @@ impl App {
     /// A question asked with the right Shift: only the answer, on a card at the bottom of the screen.
     /// The dialog gets it too (Alt+E), unless its window is open: that one is left alone.
     fn card_question(&mut self, text: String) {
+        self.wipe_old();
         self.show_pill(2, "Думаю…");
         let (id, cfg) = (self.voice_id, self.cfg.clone());
         // what it knows about the user and the last minutes' talk go along, not into the history
@@ -2957,13 +3098,14 @@ impl App {
             let req = Request { text: text.clone(), voice: true, ..Default::default() };
             let ask = Request { text: if memory.is_empty() { text.clone() } else { format!("{memory}\n{text}") }, history, ..req.clone() };
             let reply = llm::ask(&cfg, &ask, &|_| {}, &|| false);
-            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.card_done(id, text, req, reply)));
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.card_done(id, text, req, reply)));
         });
     }
 
     /// "Реши это", "какой тут ответ": a picture of the screen (where the mouse is) and the request go
     /// to the chosen AI; the answer comes on the card, its first line being the answer itself.
     fn screen_task(&mut self, text: String) {
+        self.wipe_old();
         self.live_heard = Some((text.clone(), Instant::now()));
         self.live(0, "Смотрю на экран…");
         let (id, cfg) = (self.voice_id, self.cfg.clone());
@@ -2972,7 +3114,7 @@ impl App {
             let t = Instant::now();
             let shot = native::capture_cursor_monitor().and_then(|(w, h, rgba)| clip::encode_rgba_fit(w, h, rgba, 1600)).map(|s| s.0);
             let Some(b64) = shot else {
-                let _ = slint::invoke_from_event_loop(move || with_app(|a| a.live(2, "Не получилось снять экран")));
+                let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.live(2, "Не получилось снять экран")));
                 return;
             };
             let note = "На картинке — экран пользователя. Он просит голосом (распознавание может ошибаться), речь про то, что на экране. \
@@ -2988,19 +3130,20 @@ impl App {
             }
             // the history keeps the request, not the picture
             let req = Request { images: Vec::new(), ..req };
-            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.card_done(id, text, req, reply)));
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.card_done(id, text, req, reply)));
         });
     }
 
     /// "Реши это", "реши весь тест": solved and ticked on the screen (`study`), the card tells how it goes.
     fn study(&mut self, text: String, mode: study::Mode) {
+        self.wipe_old();
         self.live_heard = Some((text.clone(), Instant::now()));
         let cfg = self.cfg.clone();
         std::thread::spawn(move || {
             let ui = |u: study::Ui| {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let _ = slint::invoke_from_event_loop(move || {
-                    with_app(|a| match u {
+                    with_app(move |a| match u {
                         study::Ui::Show(state, t) => a.live(state, &t),
                         study::Ui::Hide => {
                             if let Some(p) = &a.pill {
@@ -3019,7 +3162,7 @@ impl App {
             };
             let out = study::run(&cfg, &text, mode, &ui);
             crate::logging::trace(&format!("  итог: {out:?}"));
-            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.study_done(text, out)));
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.study_done(text, out)));
         });
     }
 
@@ -3047,6 +3190,21 @@ impl App {
         self.place_pill();
     }
 
+    /// The question back on its card (a recording had taken its place), with its time from the start.
+    fn question_again(&mut self) {
+        let (text, state, _) = self.last_card.clone();
+        let what = std::mem::replace(&mut self.card_buttons, CardButtons::None);
+        let (yes, no) = self.pill.as_ref().map(|p| (p.get_act_text().to_string(), p.get_stop_text().to_string())).unwrap_or_default();
+        if let Some(c) = &mut self.confirm {
+            c.2 = Instant::now();
+        }
+        if yes.is_empty() {
+            self.live(state, &text);
+        } else {
+            self.card_with_buttons(state, &text, &yes, &no, what);
+        }
+    }
+
     fn card_button(&mut self, yes: bool) {
         match std::mem::replace(&mut self.card_buttons, CardButtons::None) {
             CardButtons::Pause if yes => {
@@ -3056,12 +3214,11 @@ impl App {
                 study::stop();
                 self.live(1, "Остановил решение");
             }
-            CardButtons::Do(cmd, said) if yes => {
-                self.confirm = None;
-                self.do_cmd(cmd, &said, false, true);
-            }
+            CardButtons::Do(cmd, said) if yes => self.confirmed(cmd, &said),
             CardButtons::Do(cmd, _) => {
                 self.confirm = None;
+                self.after_yes.clear();
+                self.goal = None;
                 self.live(1, if matches!(cmd, command::Cmd::Erase(_)) { "Хорошо, не стираю" } else { "Хорошо, не нажимаю" });
             }
             CardButtons::Chain if yes => self.chain_resume(),
@@ -3166,9 +3323,14 @@ impl App {
     /// The card at the bottom (or where the user put it): 0 working, 1 done, 2 a problem, 3 an answer.
     /// It leaves on its own once there was time to read it, unless pinned.
     fn live(&mut self, state: i32, text: &str) {
-        // a step went wrong and said so: the chain stops there, no second message about it
+        // a step went wrong and said so: the AI tries another way, or the chain stops there with
+        // no second message about it
         if state == 2 && screen::CHAIN.load(std::sync::atomic::Ordering::SeqCst) {
-            self.chain_id += 1;
+            if self.goal.is_some() {
+                crate::logging::trace(&format!("  шаг не вышел: {text}"));
+                return proof::fail(text);
+            }
+            self.new_chain();
             screen::CHAIN.store(false, std::sync::atomic::Ordering::SeqCst);
         }
         let heard = self.heard().unwrap_or_default();
@@ -3176,21 +3338,7 @@ impl App {
         self.last_card = (text.to_string(), state, heard.clone());
         self.put_card(state, text, &heard);
         if state == 0 {
-            // long work: the card says it is still going, so that silence is not taken for a hang
-            self.card_id += 1;
-            let (card, base) = (self.card_id, text.to_string());
-            for (secs, more) in [(5u64, "ещё думаю"), (12, "долго, но работаю"), (30, "почти… задача непростая")] {
-                let base = base.clone();
-                Timer::single_shot(Duration::from_secs(secs), move || {
-                    with_app(|a| {
-                        if a.card_id == card && a.last_card.1 == 0 && a.voice.is_none() {
-                            let heard = a.last_card.2.clone();
-                            a.put_card(0, &format!("{base} · {more} ({secs} с)"), &heard);
-                        }
-                    })
-                });
-            }
-            return;
+            return self.still_working(text, &heard);
         }
         self.card_timer(match state {
             1 => 3,
@@ -3200,10 +3348,38 @@ impl App {
         });
     }
 
+    /// Long work: the card says it is still going, so that silence is not taken for a hang.
+    fn still_working(&mut self, base: &str, heard: &str) {
+        self.work_since = Some(Instant::now());
+        self.card_id += 1;
+        let card = self.card_id;
+        for (secs, more) in [(5u64, "ещё думаю"), (12, "долго, но работаю"), (30, "почти… задача непростая")] {
+            let (base, heard) = (base.to_string(), heard.to_string());
+            Timer::single_shot(Duration::from_secs(secs), move || {
+                with_app(move |a| {
+                    if a.card_id == card && a.work_since.is_some() && a.voice.is_none() {
+                        let of_task = a.card_task;
+                        a.put_card(0, &format!("{base} · {more} ({secs} с)"), &heard);
+                        a.card_task = of_task;
+                    }
+                })
+            });
+        }
+    }
+
     fn put_card(&mut self, state: i32, text: &str, heard: &str) {
+        self.card_task = false;
         self.card_buttons = CardButtons::None;
-        // a drawing or the numbers are the answer themselves: no card over them saying "done"
-        if state == 1 && !self.card_pinned && (!self.ink.is_empty() || self.labels.is_some()) {
+        if state == 0 {
+            self.work_since.get_or_insert_with(Instant::now);
+        } else {
+            self.work_since = None;
+        }
+        self.guard_start();
+        // the drawing or the numbers just asked for are the answer themselves: no card over them
+        // saying "done". The answer to anything else is shown
+        let drawn = (!self.ink.is_empty() && self.ink_by == self.phrase) || (self.labels.is_some() && self.labels_by == self.phrase);
+        if state == 1 && !self.card_pinned && drawn {
             if let Some(p) = &self.pill {
                 let _ = p.hide();
             }
@@ -3241,7 +3417,8 @@ impl App {
         p.set_card_w(w.max(300.0));
         self.place_pill();
         // one mascot on the screen: it is on the card now
-        self.mascot_apply(0, 0.0);
+        self.mascot_apply(0.0);
+        self.raise_soon();
         self.guide_sync();
         self.esc_sync();
     }
@@ -3250,11 +3427,41 @@ impl App {
     /// `unaddressed`: said without the name, maybe not to us at all.
     fn ask_to_act(&mut self, text: String, unaddressed: bool) {
         // whatever chain was under way is over: a new request
-        self.chain_id += 1;
+        self.new_chain();
         screen::CHAIN.store(false, std::sync::atomic::Ordering::SeqCst);
         self.show_pill(2, "Думаю…");
-        let (id, cfg) = (self.voice_id, self.cfg.clone());
-        let before = self.before();
+        self.think(text, unaddressed, None, None);
+    }
+
+    /// The next part of a long request: what is done, what went wrong, and the screen as it is now.
+    fn goal_next(&mut self, mut goal: Goal, trouble: Option<String>) {
+        if goal.rounds >= GOAL_ROUNDS || goal.since.elapsed() > Duration::from_secs(GOAL_SECS) {
+            let why = trouble.unwrap_or_else(|| "слишком много шагов".into());
+            return self.goal_end(&goal, &why);
+        }
+        goal.rounds += 1;
+        self.live(0, if trouble.is_some() { "Не вышло, пробую иначе…" } else { "Смотрю, что дальше…" });
+        let said = goal.said.clone();
+        self.think(said, false, Some(goal), trouble);
+    }
+
+    /// Told honestly: what was done and why the rest was not.
+    fn goal_end(&mut self, goal: &Goal, why: &str) {
+        screen::CHAIN.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.goal = None;
+        let done = goal.done.iter().rev().take(2).rev().cloned().collect::<Vec<_>>().join(", ");
+        self.acted(&goal.said, &format!("сделано: {}; не получилось: {why}", if done.is_empty() { "ничего" } else { &done }));
+        self.asked = Some(Instant::now());
+        if let Some(ear) = &mut self.ear {
+            ear.follow = Some((Instant::now() + Duration::from_secs(40), 4));
+        }
+        let did = if done.is_empty() { String::new() } else { format!("Сделал: {done}. ") };
+        self.live(2, &format!("{did}Не вышло: {why}. Скажи, как сделать иначе"));
+    }
+
+    fn think(&mut self, text: String, unaddressed: bool, goal: Option<Goal>, trouble: Option<String>) {
+        let (id, chain, cfg) = (self.voice_id, self.chain_id, self.cfg.clone());
+        let before = self.before().filter(|_| goal.is_none());
         let mut context = format!("{}{}", self.memory.for_prompt(), self.recent.for_prompt());
         if !self.files.is_empty() {
             let list: Vec<String> = self.files.iter().take(6).map(|p| p.display().to_string()).collect();
@@ -3279,13 +3486,41 @@ impl App {
             // read while the user was speaking (prefetch), when it is the same window
             let screen::Snap { elems, focused, title, exe } = screen::snap_now_or_prefetched(fg);
             let scr = command::Screen { title: &title, exe: &exe, focused: &focused, elems: &elems, drawn: &drawn };
+            // while a track plays, the window's title is the track and says nothing of the site
+            let site = command::site_in_front(&title);
+            if !site.is_empty() && !title.to_lowercase().contains(site) {
+                context += &format!("В браузере открыт сайт {site}.com.\n");
+            }
+            if let Some(g) = &goal {
+                context += "Просьба выполняется по частям, это её продолжение.\n";
+                if !g.done.is_empty() {
+                    context += &format!("Уже сделано и видно на экране: {}.\n", g.done.join("; "));
+                }
+                if let Some(t) = &trouble {
+                    context += &format!("Последний шаг НЕ вышел: {t}. Не повторяй его так же, сделай другим способом.\n");
+                }
+                context += "Посмотри на окно и элементы ниже. Что-то осталось — сделай следующие шаги. Просьба уже выполнена — {\"do\":\"done\",\"text\":\"…\"}. Сделать нельзя — {\"do\":\"fail\",\"text\":\"почему\"}.\n";
+            }
             let prompt = command::ai_prompt(&text, before.as_ref().map(|(a, d)| (a.as_str(), d.as_str())), unaddressed, &context, &scr);
             crate::logging::trace(&format!("  окно «{title}» ({exe}), элементов {}, поле: «{focused}», промпт {} знаков", elems.len(), prompt.chars().count()));
             let reply = llm::ask_agent(&cfg, prompt, Vec::new()).map(|text| llm::Reply { text, fallback: None });
             let mut cmds = reply.as_ref().ok().and_then(|r| command::from_ai_all(&r.text, &elems));
+            let mut wrote = goal.as_ref().and_then(|g| g.wrote);
             if let Some(c) = cmds.as_mut() {
                 command::steam_in_app(c, &text);
+                (*c, wrote) = command::ask_before_enter(std::mem::take(c), &elems, &focused, wrote);
+                if unaddressed {
+                    command::for_room(c);
+                }
             }
+            let more = reply.as_ref().is_ok_and(|r| command::ai_more(&r.text));
+            // the same steps at the same screen once more: going in circles
+            let print = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (&title, elems.iter().map(|e| &e.name).collect::<Vec<_>>(), format!("{cmds:?}")).hash(&mut h);
+                h.finish()
+            };
             crate::logging::trace(&format!("  → {}", cmds.as_ref().map_or("не разобрал ответ — уходит вопросом".into(), |c| format!("{c:?}"))));
             // which actions were chosen (not the words): enough to see why something went wrong
             if let Some(c) = &cmds {
@@ -3293,18 +3528,33 @@ impl App {
                 log_err(&format!("agent chose: {}", kinds.join(", ")));
             }
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|a| {
+                with_app(move |a| {
                     // a new recording started meanwhile: this one is outdated
-                    if a.voice.is_some() || a.voice_id != id {
+                    if a.voice.is_some() || a.voice_id != id || a.chain_id != chain {
                         return;
                     }
                     a.hide_pill();
+                    if let (Some(g), Some(c)) = (&goal, &cmds) {
+                        if g.tried.contains(&print) {
+                            return a.goal_end(g, trouble.as_deref().unwrap_or("шаги ничего не меняют на экране"));
+                        }
+                        if !command::on_screen_only(c) {
+                            return a.goal_end(g, "дальше нужно действие не на экране, скажи о нём отдельно");
+                        }
+                    }
+                    let mut next = goal.unwrap_or_else(|| Goal { said: text.clone(), done: Vec::new(), rounds: 0, since: Instant::now(), more: false, tried: Vec::new(), wrote: None });
+                    next.more = more;
+                    next.wrote = wrote;
+                    next.tried.push(print);
+                    let first = next.rounds == 0;
                     match reply {
                         Ok(r) => match cmds {
                             Some(cmds) if matches!(cmds.as_slice(), [command::Cmd::Ignore]) => {
-                                // talk in the room: no card about it
+                                // talk in the room: no card about it; said to the assistant: told so
                                 if unaddressed {
                                     a.live_heard = None;
+                                } else {
+                                    a.live(2, "Не понял, что сделать. Скажи иначе");
                                 }
                             }
                             Some(cmds) => {
@@ -3312,16 +3562,23 @@ impl App {
                                 if let Some(say) = command::ai_say(&r.text).filter(|_| !talk) {
                                     a.live(0, &say);
                                 }
-                                a.run_voice(cmds, &text, false)
+                                if first {
+                                    a.remember_cmds(&cmds);
+                                }
+                                a.run_chain(cmds, &text, 0, Some(next))
                             }
                             // it meant to do something we cannot: said so, never answered as if it were done
+                            // a phrase or an action we do not have: once more, told so
+                            None if first && command::is_unknown_action(&r.text) => a.goal_next(next, Some("такого действия или готовой команды нет, выбери из списка".into())),
                             None if command::is_unknown_action(&r.text) => {
                                 a.acted(&text, "не понял, как это сделать; ничего не сделано");
                                 a.live(2, "Не понял, как это сделать. Скажи иначе или по шагам")
                             }
+                            None if !first => a.goal_end(&next, "не понял, что делать дальше"),
                             None => a.card_question(text),
                         },
-                        Err(e) => a.flash_pill(&e),
+                        Err(e) if !first => a.goal_end(&next, &e),
+                        Err(e) => a.live(2, &e.replace(llm::NEED_OTHER_KEY, "")),
                     }
                 })
             });
@@ -3339,11 +3596,16 @@ impl App {
             Cmd::Keys(k, _) if from_list && card_fresh && (k == [phrases::VK_CTRL, 0xBB] || k == [phrases::VK_CTRL, 0xBD]) => {
                 Cmd::CardSize(if k[1] == 0xBB { 1 } else { -1 })
             }
+            // "сделай буквы крупнее" with no answer of ours on the screen: the page's own letters
+            Cmd::CardSize(k @ (1 | -1)) if !card_fresh && !self.card_visible() && proof::in_browser(screen::foreground()) => {
+                Cmd::Keys(if k == 1 { &[phrases::VK_CTRL, 0xBB] } else { &[phrases::VK_CTRL, 0xBD] }, 2)
+            }
             c => c,
         };
         if !matches!(cmd, Cmd::Ask(_)) {
             self.asked = None;
         }
+        tabs::NEW_TAB.store(quick::wants_new_tab(said), std::sync::atomic::Ordering::SeqCst);
         if !confirmed {
             if let Some(q) = command::confirm_question(&cmd) {
                 return self.ask_confirm(cmd, said, &q);
@@ -3353,12 +3615,26 @@ impl App {
                 return self.ask_confirm(cmd, said, "Отдать задачу Claude? Он сам создаст и изменит файлы");
             }
         }
+        // a new request takes the old drawings and numbers away, unless it is about them
+        if !matches!(
+            cmd,
+            Cmd::Ignore | Cmd::Draw(_) | Cmd::Point(_) | Cmd::InkUndo | Cmd::InkClear | Cmd::ClickMark | Cmd::Erase(_) | Cmd::Ask(_) | Cmd::Confirm(..) | Cmd::ShowLabels | Cmd::HideLabels | Cmd::ClickNumber(_)
+        ) {
+            self.wipe_old();
+        }
         match cmd {
             Cmd::Ignore => {}
             Cmd::Switch(p, m) => {
                 self.switch_by_voice(p, m);
                 self.acted(said, "сменили нейросеть");
             }
+            Cmd::Done(ok, text) => {
+                let did = self.goal.take().map(|g| g.done.join(", ")).filter(|d| !d.is_empty());
+                self.acted(said, &format!("{}{text}", did.map(|d| format!("{d}; ")).unwrap_or_default()));
+                screen::CHAIN.store(false, std::sync::atomic::Ordering::SeqCst);
+                self.live(if ok { 1 } else { 2 }, &text);
+            }
+            Cmd::Question(q) => self.card_question(if q.is_empty() { said.to_string() } else { q }),
             Cmd::Say(answer) => {
                 self.show_card(&answer);
                 self.acted(said, &answer);
@@ -3374,10 +3650,37 @@ impl App {
                 }
                 self.do_cmds(last, said);
             }
-            Cmd::Timer { secs, label } => self.start_timer(secs, label),
+            Cmd::Timer { secs, label } => {
+                self.cfg.reminders.push((chrono::Local::now().timestamp() + secs as i64, label.clone()));
+                self.save_now();
+                self.start_timer(secs, label);
+            }
+            Cmd::Later { secs, what } => {
+                let words = command::later_words(&what);
+                self.later.insert(self.timer_seq + 1, what);
+                self.start_timer(secs, words.clone());
+                let text = format!("{}{} через {}", words.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(), words.chars().skip(1).collect::<String>(), phrases::say_duration(secs));
+                self.flash_pill(&text);
+                self.acted(said, &text);
+            }
+            Cmd::TimerDrop(of) => {
+                let Some(i) = self.timers.iter().position(|t| phrases::same_thing(&of, &t.2)) else {
+                    return self.live(2, &format!("Не нашёл напоминание про «{of}»"));
+                };
+                let (id, _, label) = self.timers.remove(i);
+                self.later.remove(&id);
+                if let Some(k) = self.cfg.reminders.iter().position(|r| r.1 == label) {
+                    self.cfg.reminders.remove(k);
+                    self.save_now();
+                }
+                self.flash_pill(&format!("Убрал напоминание «{label}»"));
+            }
             Cmd::TimerCancel => {
                 let n = self.timers.len();
                 self.timers.clear();
+                self.later.clear();
+                self.cfg.reminders.clear();
+                self.save_now();
                 self.flash_pill(if n == 0 { "Таймеров нет" } else { "Таймер отменён" });
             }
             Cmd::FollowSecs(n) => {
@@ -3395,7 +3698,22 @@ impl App {
                 };
                 self.flash_pill(&text);
             }
-            Cmd::Click { target, how } => self.click_by_name(target, how, said),
+            // found on the screen first, then pressed and checked
+            Cmd::Click { .. } | Cmd::Pick(_) | Cmd::Full(_) | Cmd::Skip => self.run_chain(vec![cmd], said, 0, None),
+            Cmd::OnScreen => {
+                self.new_chain();
+                screen::CHAIN.store(false, std::sync::atomic::Ordering::SeqCst);
+                match study::mode_of(said) {
+                    study::Mode::Look => self.screen_task(said.to_string()),
+                    m => self.study(said.to_string(), m),
+                }
+            }
+            Cmd::Wrong => {
+                self.new_chain();
+                if !self.chain_words("не то") {
+                    self.live(3, "Понял, не то. Скажи, что нужно было сделать");
+                }
+            }
             Cmd::Point(what) => self.point_at(what, said),
             Cmd::ClickMark => {
                 let Some((x, y, name)) = self.mark_at.clone() else { return self.flash_pill("Сначала спроси «где тут …»") };
@@ -3411,8 +3729,9 @@ impl App {
                 self.ink_show();
                 self.flash_pill("Убрал");
             }
-            Cmd::InkClear if self.ink.is_empty() && command::normalize(said).starts_with("сотри") => {
-                return self.do_cmd(Cmd::Erase(true), said, false, true);
+            // "сотри всё" with no drawings: the text, but only after a "да"; "сотри рисунок" is never the text
+            Cmd::InkClear if self.ink.is_empty() && command::normalize(said) == "сотри все" => {
+                return self.do_cmd(Cmd::Erase(true), said, false, false);
             }
             Cmd::InkClear => {
                 let had = !self.ink.is_empty();
@@ -3492,15 +3811,18 @@ impl App {
                 self.last_action = None;
                 self.flash_pill("Начинаем с чистого листа");
             }
-            Cmd::TypeInto { field, text } => self.type_into(field, text),
+            Cmd::TypeInto { ref field, .. } if !field.is_empty() => self.run_chain(vec![cmd], said, 0, None),
+            Cmd::TypeInto { text, .. } => self.type_into(text),
             Cmd::CloseTab(name) => {
                 let word = command::site_word(&name).unwrap_or_else(|| name.clone());
                 self.show_pill(2, "Ищу вкладку…");
                 let (id, said) = (self.voice_id, said.to_string());
+                let busy = proof::Busy::new();
                 std::thread::spawn(move || {
                     let res = command::close_tab(&word);
+                    drop(busy);
                     let _ = slint::invoke_from_event_loop(move || {
-                        with_app(|a| {
+                        with_app(move |a| {
                             if a.voice.is_some() || a.voice_id != id {
                                 return;
                             }
@@ -3509,7 +3831,7 @@ impl App {
                                     a.flash_pill(&t);
                                     a.acted(&said, &t);
                                 }
-                                Err(t) => a.flash_pill(&t),
+                                Err(t) => a.live(2, &t),
                             }
                         })
                     });
@@ -3575,7 +3897,10 @@ impl App {
                     ear.follow = Some((Instant::now() + Duration::from_secs(60), 4));
                 }
             }
-            Cmd::Confirm(_, cmds) => self.run_voice(cmds, said, false),
+            Cmd::Confirm(_, cmds) => {
+                let n = cmds.len();
+                self.run_chain(cmds, said, n, None)
+            }
             Cmd::OpenFile { name, ext, place, with } => self.open_file(name, ext, place, with, said),
             Cmd::NewFile { name, ext, place, with } => {
                 let ext = if ext.is_empty() && name.is_empty() { "txt".to_string() } else { ext };
@@ -3604,17 +3929,19 @@ impl App {
                 }
             }
             // a song asked for while SoundCloud is in front: from SoundCloud
-            Cmd::Play(q) if wintext::title(screen::foreground()).to_lowercase().contains("soundcloud") => self.do_cmd(Cmd::PlaySc(q), said, from_list, confirmed),
+            Cmd::Play(q) if command::site_in_front(&wintext::title(screen::foreground())) == "soundcloud" && !command::normalize(said).contains("ютуб") => self.do_cmd(Cmd::PlaySc(q), said, from_list, confirmed),
             Cmd::Like => self.like(said),
             // "включи": done off the window's thread, and only "играю" when it really plays
             Cmd::Media(media::Act::Play) => {
                 self.live(0, "Включаю…");
                 let said = said.to_string();
                 let cfg = self.cfg.clone();
+                let busy = proof::Busy::new();
                 std::thread::spawn(move || {
+                    let _busy = busy;
                     let res = command::play_now().or_else(|e| play_by_eye(&cfg).ok_or(e));
                     let _ = slint::invoke_from_event_loop(move || {
-                        with_app(|a| match res {
+                        with_app(move |a| match res {
                             Ok(note) => {
                                 a.live(1, &note);
                                 a.acted(&said, &note);
@@ -3623,6 +3950,29 @@ impl App {
                                 a.acted(&said, &format!("не получилось включить: {e}"));
                                 a.live(2, &e);
                             }
+                        })
+                    });
+                });
+            }
+            // pause, next, seek: done, then the player is asked whether it took it
+            Cmd::Media(act) => {
+                let said = said.to_string();
+                let busy = proof::Busy::new();
+                std::thread::spawn(move || {
+                    let res = command::media_sure(act);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_app(move |a| {
+                            match res {
+                                Ok(note) => {
+                                    a.flash_pill(&note);
+                                    a.acted(&said, &note);
+                                }
+                                Err(e) => {
+                                    a.acted(&said, &format!("не получилось: {e}"));
+                                    a.live(2, &e);
+                                }
+                            }
+                            drop(busy);
                         })
                     });
                 });
@@ -3638,14 +3988,14 @@ impl App {
                 }
                 let said = said.to_string();
                 Timer::single_shot(Duration::from_millis(260), move || {
-                    with_app(|a| {
+                    with_app(move |a| {
                         a.hide_labels();
                         let risky = screen::is_risky(&e.name);
                         a.do_cmd(Cmd::ClickAt { x: e.x, y: e.y, name: e.name, how: 0, risky }, &said, false, false);
                     })
                 });
             }
-            cmd => match {
+            cmd => {
                 // the volume before, for "верни как было"
                 if let Cmd::Volume { set, by } = &cmd {
                     if set.is_some() || *by != 0 {
@@ -3654,23 +4004,59 @@ impl App {
                         }
                     }
                 }
-                command::run(&cmd)
-            } {
-                Ok(note) => {
-                    match &cmd {
-                        Cmd::Type(t) | Cmd::TypeAt { text: t, .. } => {
-                            self.last_typed = Some((t.chars().count(), Instant::now()));
-                            self.undo = Some((Change::Typed(t.chars().count()), Instant::now()));
-                        }
-                        _ => {}
-                    }
-                    self.flash_pill(&note);
-                    // what exactly was done matters for a correction
-                    self.acted(said, &format!("{note} ({cmd:?})"));
+                if !command::slow(&cmd) {
+                    let res = command::run(&cmd);
+                    return self.ran(cmd, res, said, from_list);
                 }
-                Err(_) if from_list && matches!(cmd, Cmd::Open(_)) => self.ask_to_act(said.to_string(), false),
-                Err(note) => self.flash_pill(&note),
-            },
+                // a sleep inside, a program being started, a player that does not answer: the window lives on
+                let (id, voice, said) = (self.chain_id, self.voice_id, said.to_string());
+                let busy = proof::Busy::new();
+                std::thread::spawn(move || {
+                    let res = command::run_apart(&cmd);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_app(move |a| {
+                            // another request came meanwhile, or is being said: its card is not to be covered
+                            let free = a.voice.is_none() && a.voice_id == voice;
+                            if a.chain_id == id && (free || screen::CHAIN.load(std::sync::atomic::Ordering::SeqCst)) {
+                                a.ran(cmd, res, &said, from_list);
+                            } else if let Ok(note) = res {
+                                a.keep_typed(&cmd);
+                                a.acted(&said, &format!("{note} ({cmd:?})"));
+                            }
+                            drop(busy);
+                        })
+                    });
+                });
+            }
+        }
+    }
+
+    /// How much was typed, for "верни" and "сотри".
+    fn keep_typed(&mut self, cmd: &command::Cmd) {
+        if let command::Cmd::Type(t) | command::Cmd::TypeAt { text: t, .. } = cmd {
+            self.last_typed = Some((t.chars().count(), Instant::now()));
+            self.undo = Some((Change::Typed(t.chars().count()), Instant::now()));
+        }
+    }
+
+    /// What `command::run` answered: to the card, for "верни" and for a correction.
+    fn ran(&mut self, cmd: command::Cmd, res: Result<String, String>, said: &str, from_list: bool) {
+        use command::Cmd;
+        match res {
+            Ok(note) => {
+                self.keep_typed(&cmd);
+                // a step that shows on the screen: "готово" only after it is seen there
+                if proof::checked(&cmd) && screen::CHAIN.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.live(0, &doing(&note));
+                    self.note = Some(did(&note));
+                } else {
+                    self.flash_pill(&note);
+                }
+                // what exactly was done matters for a correction
+                self.acted(said, &format!("{note} ({cmd:?})"));
+            }
+            Err(_) if from_list && matches!(cmd, Cmd::Open(_) | Cmd::Close(_) | Cmd::Focus(_) | Cmd::CloseTab(_)) => self.ask_to_act(said.to_string(), false),
+            Err(note) => self.live(2, &note),
         }
     }
 
@@ -3702,7 +4088,7 @@ impl App {
         std::thread::spawn(move || {
             let reply = llm::ask_agent(&cfg, command::pick_prompt(&list, &said), Vec::new()).map(|text| llm::Reply { text, fallback: None });
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|a| {
+                with_app(move |a| {
                     if a.voice.is_some() || a.voice_id != id {
                         return;
                     }
@@ -3760,10 +4146,15 @@ impl App {
         drop(v.rec.take());
         self.voice_timer.stop();
         self.drop_escape_key();
+        self.ear_busy = None;
         self.hide_pill();
         let ui = self.ui();
         ui.set_recording(false);
         ui.set_transcribing(false);
+        if let Some((id, card)) = self.interrupted.take().filter(|_| !v.transcribing && v.by_key && self.voice_id == v.id) {
+            self.voice_id = id;
+            self.live(0, &card);
+        }
     }
 
     fn drop_escape_key(&mut self) {
@@ -3829,26 +4220,30 @@ impl App {
         if phase == 2 {
             let heard = self.heard().unwrap_or_default();
             let state = if message.ends_with('…') { 0 } else if is_problem(message) { 2 } else { 1 };
-            return self.put_card(state, message, &heard);
+            self.put_card(state, message, &heard);
+            if state == 0 {
+                self.still_working(message, &heard);
+            }
+            return;
         }
         if self.pill.is_none() {
             match VoicePill::new() {
                 Ok(p) => {
                     p.on_dismiss(|| {
-                        let _ = slint::invoke_from_event_loop(|| with_app(|a| a.hide_pill()));
+                        let _ = slint::invoke_from_event_loop(|| with_app(move |a| a.hide_pill()));
                     });
                     p.on_act(|| {
-                        let _ = slint::invoke_from_event_loop(|| with_app(|a| a.card_button(true)));
+                        let _ = slint::invoke_from_event_loop(|| with_app(move |a| a.card_button(true)));
                     });
                     p.on_stop(|| {
-                        let _ = slint::invoke_from_event_loop(|| with_app(|a| a.card_button(false)));
+                        let _ = slint::invoke_from_event_loop(|| with_app(move |a| a.card_button(false)));
                     });
                     p.on_open_chat(|| {
-                        let _ = slint::invoke_from_event_loop(|| with_app(|a| a.card_to_chat()));
+                        let _ = slint::invoke_from_event_loop(|| with_app(move |a| a.card_to_chat()));
                     });
                     // moved at once: a delayed move would add up the same shift twice
-                    p.on_drag(|dx, dy| with_app(|a| a.card_drag(dx, dy)));
-                    p.on_dropped(|| with_app(|a| a.memory.save()));
+                    p.on_drag(|dx, dy| with_app(move |a| a.card_drag(dx, dy)));
+                    p.on_dropped(|| with_app(move |a| a.memory.save()));
                     let t = p.global::<Theme>();
                     t.set_dark(self.dark);
                     set_custom_theme(&t, self.cfg.custom_rgb());
@@ -3865,7 +4260,7 @@ impl App {
             p.set_on(false);
             let _ = p.show();
             Timer::single_shot(Duration::from_millis(40), || {
-                with_app(|a| {
+                with_app(move |a| {
                     if let Some(p) = &a.pill {
                         p.set_on(true);
                     }
@@ -3896,7 +4291,7 @@ impl App {
     fn card_timer(&mut self, secs: u64) {
         fn wait(card: u64, voice: u64, secs: u64) {
             Timer::single_shot(Duration::from_secs(secs), move || {
-                with_app(|a| {
+                with_app(move |a| {
                     if a.voice.is_some() || a.voice_id != voice || a.card_id != card || a.card_pinned {
                         return;
                     }
@@ -3904,6 +4299,7 @@ impl App {
                         return wait(card, voice, 2);
                     }
                     a.live_heard = None;
+                    a.drop_question();
                     a.hide_pill();
                 })
             });
@@ -3931,20 +4327,54 @@ impl App {
         }
     }
 
+    /// Everything of the assistant's off the screen at once, and what it is thinking about dropped.
+    /// The question "да или нет?" is gone from the screen: a later "да" is about something else.
+    fn drop_question(&mut self) {
+        if self.confirm.take().is_some() {
+            self.after_yes.clear();
+            self.goal = None;
+        }
+    }
+
+    /// A question waits for its "да" now (20 s, as long as its card stands).
+    fn asking(&self) -> bool {
+        self.confirm.as_ref().is_some_and(|c| c.2.elapsed() < Duration::from_secs(20))
+    }
+
+    /// The user's own request is under way: a reminder or a background task waits with its card.
+    fn busy_for_user(&self) -> bool {
+        self.voice.is_some() || self.asking() || screen::CHAIN.load(std::sync::atomic::Ordering::SeqCst) || (self.work_since.is_some() && !self.card_task)
+    }
+
+    /// Shows it when the user's own request is over (at once, when there is none).
+    fn when_free(&mut self, f: impl FnOnce(&mut App) + 'static) {
+        if !self.busy_for_user() {
+            return f(self);
+        }
+        Timer::single_shot(Duration::from_millis(700), move || with_app(move |a| a.when_free(f)));
+    }
+
     fn esc_step(&mut self) {
+        self.drop_question();
+        // "Скажи, что сделать" waits for nothing any more: the next phrase is not its answer
+        self.asked = None;
         if self.voice.is_some() {
             self.voice_cancel();
-        } else if self.labels.is_some() || !self.ink.is_empty() {
-            self.hide_labels();
-            self.ink.clear();
-            self.mark_at = None;
-            self.ink_show();
-        } else if self.visible && self.overlay_view {
-            self.hide_window();
-        } else if self.card_visible() {
+        } else if self.labels.is_some() || !self.ink.is_empty() || self.card_visible() {
+            if self.work_since.take().is_some() && !study::running() && self.task_bg.is_none() {
+                self.voice_id += 1;
+                self.new_chain();
+                screen::CHAIN.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            if self.labels.is_some() {
+                self.hide_labels();
+            }
+            self.ink_wipe();
             self.card_pinned = false;
             self.live_heard = None;
             self.hide_pill();
+        } else if self.visible && self.overlay_view {
+            self.hide_window();
         }
         self.esc_sync();
     }
@@ -3989,11 +4419,11 @@ impl App {
         });
         match hwnd_of(p.window()) {
             Some(h) => {
-                native::set_no_activate(h, true);
+                native::overlay_style(h, false);
                 native::set_window_rect(h, x, y, w, ht);
             }
             // just shown for the first time: Windows has no window for it yet
-            None => Timer::single_shot(Duration::from_millis(30), || with_app(|a| a.place_pill())),
+            None => Timer::single_shot(Duration::from_millis(30), || with_app(move |a| a.place_pill())),
         }
     }
 
@@ -4005,6 +4435,7 @@ impl App {
                 return self.put_card(state, &text, &heard);
             }
         }
+        self.work_since = None;
         if let Some(p) = &self.pill {
             let _ = p.hide();
         }
@@ -4058,6 +4489,7 @@ impl App {
         ui.set_voice_follow_index(fi as i32);
         let profile = wake::Profile::load(&config::data_dir());
         ui.set_wake_recorded(profile.is_some());
+        ui.set_wake_ready(profile.is_some() || local_stt::available_now());
         ui.set_wake_name(profile.map(|p| p.name).unwrap_or_else(|| "Минти".into()).into());
     }
 
@@ -4074,8 +4506,9 @@ impl App {
         self.cfg.voice_tap_vk = key(ui.get_tap_key_index());
         self.cfg.test_vk = Some(key(ui.get_test_key_index()).unwrap_or(0));
         self.cfg.voice_follow = config::FOLLOW_STEPS.get(ui.get_voice_follow_index().max(0) as usize).copied();
-        // by the name without a recorded name: record it first, the switch goes on after that
-        if name && wake::Profile::load(&config::data_dir()).is_none() {
+        // no recognition on this computer: the name can only be told by its recordings. Recorded
+        // first, the switch goes on after that
+        if name && !local_stt::available_now() && wake::Profile::load(&config::data_dir()).is_none() {
             ui.set_voice_name(false);
             self.cfg.voice_name = false;
             self.save_now();
@@ -4103,11 +4536,13 @@ impl App {
             llm::claude_spare_stop();
             return;
         }
-        if let Err(e) = command::watch(|k| with_app(|a| a.command_key(k))) {
-            log_err(&format!("right shift: {e}"));
+        if !cfg!(feature = "lab") {
+            if let Err(e) = command::watch(|k| with_app(move |a| a.command_key(k))) {
+                log_err(&format!("right shift: {e}"));
+            }
         }
         if !self.game_timer.running() {
-            self.game_timer.start(TimerMode::Repeated, Duration::from_secs(2), || with_app(|a| a.game_check()));
+            self.game_timer.start(TimerMode::Repeated, Duration::from_secs(2), || with_app(move |a| a.game_check()));
         }
         command::set_keys(self.cfg.voice_hold(), self.cfg.voice_tap(), self.cfg.hold_vk(), self.cfg.tap_vk(), self.cfg.test_vk());
         self.ear_base();
@@ -4120,11 +4555,12 @@ impl App {
             return;
         }
         let profile = if self.cfg.voice_name { wake::Profile::load(&config::data_dir()) } else { None };
-        match (&self.ear, profile) {
-            (None, Some(p)) => {
-                self.ear_start(EarState::Waiting(p));
+        let on = self.cfg.voice_name && (profile.is_some() || local_stt::available_now());
+        match &self.ear {
+            None if on => {
+                self.ear_start(EarState::Waiting(profile));
             }
-            (Some(Ear { state: EarState::Waiting(_) | EarState::Request(..), .. }), None) => self.ear_off_quiet(),
+            Some(Ear { state: EarState::Waiting(_) | EarState::Request(..), .. }) if !on => self.ear_off_quiet(),
             _ => {}
         }
     }
@@ -4222,7 +4658,7 @@ impl App {
         let text = text.to_string();
         // once the typing stops
         Timer::single_shot(Duration::from_millis(350), move || {
-            with_app(|a| {
+            with_app(move |a| {
                 if a.ask_gen != gen || text.trim().chars().count() < 3 {
                     return;
                 }
@@ -4247,9 +4683,9 @@ impl App {
         ui.global::<Guide>().set_flash("".into());
         ui.global::<Guide>().set_flash_y(-1.0);
         // the rows of that section have to be there first
-        Timer::single_shot(Duration::from_millis(60), move || with_app(|a| a.ui().global::<Guide>().set_flash(name.into())));
+        Timer::single_shot(Duration::from_millis(60), move || with_app(move |a| a.ui().global::<Guide>().set_flash(name.into())));
         Timer::single_shot(Duration::from_millis(2600), move || {
-            with_app(|a| {
+            with_app(move |a| {
                 if a.ask_gen == gen {
                     a.ui().global::<Guide>().set_flash("".into());
                 }
@@ -4410,7 +4846,7 @@ impl App {
         ui.set_stt_sub(sub.into());
         ui.set_stt_button(button.into());
         if loading {
-            Timer::single_shot(Duration::from_millis(500), || with_app(|a| a.fill_stt()));
+            Timer::single_shot(Duration::from_millis(500), || with_app(move |a| a.fill_stt()));
         }
     }
 
@@ -4420,7 +4856,7 @@ impl App {
         } else {
             local_stt::get::start();
         }
-        Timer::single_shot(Duration::from_millis(100), || with_app(|a| a.fill_stt()));
+        Timer::single_shot(Duration::from_millis(100), || with_app(move |a| a.fill_stt()));
     }
 
     fn fill_settings(&mut self) {
@@ -4560,7 +4996,7 @@ impl App {
         self.key_edit_gen += 1;
         let gen = self.key_edit_gen;
         Timer::single_shot(Duration::from_millis(700), move || {
-            with_app(|a| {
+            with_app(move |a| {
                 if a.key_edit_gen == gen {
                     a.key_done();
                 }
@@ -4726,7 +5162,7 @@ impl App {
         std::thread::spawn(move || {
             let res = llm::check_key(p, &key, &model);
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|a| {
+                with_app(move |a| {
                     let (ok, text) = match res {
                         Ok(t) if config::Config::is_local_cli(p) => (true, t),
                         Ok(_) => (true, i18n::tr("Ключ работает")),
@@ -4760,7 +5196,7 @@ impl App {
         std::thread::spawn(move || {
             let res = llm::custom_models(&url, &key);
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|a| {
+                with_app(move |a| {
                     // the answer for an address or key that has been changed since is of no use
                     if a.cfg.custom_url.trim() != url || a.cfg.custom_key.trim() != key {
                         return;
@@ -5161,7 +5597,7 @@ impl App {
         std::thread::spawn(|| {
             let res = update::check();
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|a| {
+                with_app(move |a| {
                     let text = match res {
                         Ok(Some(rel)) => {
                             let t = i18n::trf("Есть версия {v}: нажми «Обновить» в окне чата.", &[("v", &rel.version)]);
@@ -5197,7 +5633,7 @@ impl App {
                 Ok(()) => {
                     let _ = slint::quit_event_loop();
                 }
-                Err(e) => with_app(|a| {
+                Err(e) => with_app(move |a| {
                     log_err(&format!("update: {e}"));
                     a.updating = false;
                     a.update_error = i18n::trf("Не получилось: {e}", &[("e", &e.to_string())]);
@@ -5326,7 +5762,7 @@ fn main() {
     ui.window().on_winit_window_event(|_, event| {
         if let slint::winit_030::winit::event::WindowEvent::DroppedFile(path) = event {
             let path = path.clone();
-            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.files_dropped(path)));
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.files_dropped(path)));
         }
         slint::winit_030::EventResult::Propagate
     });
@@ -5436,21 +5872,38 @@ fn main() {
         ear_dot: None,
         mascot_seen: Instant::now(),
         mascot_timer: Timer::default(),
+        guard_timer: Timer::default(),
+        mascot_steps: 0,
+        key_up: None,
+        work_since: None,
+        raise_tries: 0,
+        card_task: false,
+        interrupted: None,
+        contested: None,
+        phrase: 0,
+        ink_by: 0,
+        labels_by: 0,
+        rec_note: (false, 0),
         ink_guide: false,
         ink_fresh: false,
         last_action: None,
         last_typed: None,
-        refreshing: false,
         confirm: None,
         card_buttons: CardButtons::None,
         ear_busy: None,
         chain_id: 0,
+        goal: None,
+        after_yes: Vec::new(),
+        sure: 0,
+        note: None,
         chain_list: false,
         chain_paused: None,
         correcting: None,
+        voice_by_key: false,
         last_cmds: Vec::new(),
         last_cmds_at: None,
         timers: Vec::new(),
+        later: Default::default(),
         timer_seq: 0,
         labels: None,
         labels_win: None,
@@ -5463,6 +5916,7 @@ fn main() {
         ink_area: None,
         ink_win: None,
         ink_closes: Vec::new(),
+        ink_clear: None,
         ink_seq: 0,
         mark_at: None,
         task_watch: None,
@@ -5485,99 +5939,97 @@ fn main() {
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
 
     // ---- UI callbacks ----
-    ui.on_submit(|text| with_app(|a| a.submit(text.to_string())));
-    ui.on_stop(|| with_app(|a| a.stop()));
-    ui.on_next_clicked(|q| with_app(|a| a.ask_next(q.to_string())));
-    ui.on_translate_answer(|| with_app(|a| a.translate_answer()));
-    ui.on_retry(|| with_app(|a| a.retry()));
-    ui.on_copy_turn(|i| with_app(|a| a.copy_turn(i.max(0) as usize)));
-    ui.on_rate_answer(|i, v| with_app(|a| a.rate_answer(i.max(0) as usize, v.signum() as i8)));
-    ui.on_toggle_more(|i| with_app(|a| a.toggle_more(i.max(0) as usize)));
+    ui.on_submit(|text| with_app(move |a| a.submit(text.to_string())));
+    ui.on_stop(|| with_app(move |a| a.stop()));
+    ui.on_next_clicked(|q| with_app(move |a| a.ask_next(q.to_string())));
+    ui.on_translate_answer(|| with_app(move |a| a.translate_answer()));
+    ui.on_retry(|| with_app(move |a| a.retry()));
+    ui.on_copy_turn(|i| with_app(move |a| a.copy_turn(i.max(0) as usize)));
+    ui.on_rate_answer(|i, v| with_app(move |a| a.rate_answer(i.max(0) as usize, v.signum() as i8)));
+    ui.on_toggle_more(|i| with_app(move |a| a.toggle_more(i.max(0) as usize)));
     ui.on_model_row_picked(|i| {
-        let _ = slint::invoke_from_event_loop(move || with_app(|a| a.model_row_picked(i.max(0) as usize)));
+        let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.model_row_picked(i.max(0) as usize)));
     });
     ui.on_recent_picked(|i| {
-        with_app(|a| {
+        with_app(move |a| {
             let id = a.recent_ids.get(i.max(0) as usize).copied();
             a.history_go_on(id)
         })
     });
-    ui.on_notice_agreed(|| with_app(|a| a.notice_answer(true)));
-    ui.on_notice_declined(|| with_app(|a| a.notice_answer(false)));
-    ui.on_history_search(|| with_app(|a| a.refresh_history()));
-    ui.on_history_go_on(|| with_app(|a| a.history_go_on(a.hist_sel)));
-    ui.on_history_copy(|| with_app(|a| a.history_copy()));
-    ui.on_history_delete(|| with_app(|a| a.history_delete()));
-    ui.on_settings_ask(|t| with_app(|a| a.settings_ask(&t)));
+    ui.on_notice_agreed(|| with_app(move |a| a.notice_answer(true)));
+    ui.on_notice_declined(|| with_app(move |a| a.notice_answer(false)));
+    ui.on_history_search(|| with_app(move |a| a.refresh_history()));
+    ui.on_history_go_on(|| with_app(move |a| a.history_go_on(a.hist_sel)));
+    ui.on_history_copy(|| with_app(move |a| a.history_copy()));
+    ui.on_history_delete(|| with_app(move |a| a.history_delete()));
+    ui.on_settings_ask(|t| with_app(move |a| a.settings_ask(&t)));
     ui.on_news_try(|go| {
-        let _ = slint::invoke_from_event_loop(move || with_app(|a| a.news_try(&go)));
+        let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.news_try(&go)));
     });
-    ui.on_setup_next(|| with_app(|a| a.setup_next()));
-    ui.on_ov_visible_changed(|v| with_app(|a| a.set_overlay_visible(v)));
+    ui.on_setup_next(|| with_app(move |a| a.setup_next()));
+    ui.on_ov_visible_changed(|v| with_app(move |a| a.set_overlay_visible(v)));
     ui.on_copy_code(|t| clip::set_text(&t));
-    ui.on_toggle_sources(|i| with_app(|a| a.toggle_sources(i.max(0) as usize)));
-    ui.on_web_toggle(|| with_app(|a| a.toggle_web()));
+    ui.on_toggle_sources(|i| with_app(move |a| a.toggle_sources(i.max(0) as usize)));
+    ui.on_web_toggle(|| with_app(move |a| a.toggle_web()));
     ui.on_open_source(|url| {
         let url = url.to_string();
         if url.starts_with("https://") || url.starts_with("http://") {
             native::open_url(&url);
         }
     });
-    ui.on_turn_action(|s| with_app(|a| a.turn_action(&s)));
-    ui.on_mic_clicked(|| with_app(|a| a.mic_clicked()));
-    ui.on_attach_pick(|folder| with_app(|a| a.attach_pick(folder)));
-    ui.on_remove_file(|i| with_app(|a| a.remove_file(i.max(0) as usize)));
+    ui.on_turn_action(|s| with_app(move |a| a.turn_action(&s)));
+    ui.on_mic_clicked(|| with_app(move |a| a.mic_clicked()));
+    ui.on_attach_pick(|folder| with_app(move |a| a.attach_pick(folder)));
+    ui.on_remove_file(|i| with_app(move |a| a.remove_file(i.max(0) as usize)));
     ui.on_paste_image(|| {
-        let mut handled = false;
-        with_app(|a| handled = a.paste_image());
-        handled
+        ask_app(|a| a.paste_image()).unwrap_or(false)
     });
-    ui.on_remove_image(|i| with_app(|a| a.remove_image(i.max(0) as usize)));
-    ui.on_toggle_history(|| with_app(|a| a.toggle_history()));
-    ui.on_new_chat(|| with_app(|a| a.new_chat_clicked()));
-    ui.on_history_selected(|i| with_app(|a| a.history_show(i.max(0) as usize)));
-    ui.on_clear_history(|| with_app(|a| a.clear_history()));
-    ui.on_toggle_settings(|| with_app(|a| a.toggle_settings()));
-    ui.on_mode_picked(|i| with_app(|a| a.pick_mode(i)));
-    ui.on_mode_save_own(|| with_app(|a| a.save_own_mode()));
+    ui.on_remove_image(|i| with_app(move |a| a.remove_image(i.max(0) as usize)));
+    ui.on_toggle_history(|| with_app(move |a| a.toggle_history()));
+    ui.on_new_chat(|| with_app(move |a| a.new_chat_clicked()));
+    ui.on_history_selected(|i| with_app(move |a| a.history_show(i.max(0) as usize)));
+    ui.on_clear_history(|| with_app(move |a| a.clear_history()));
+    ui.on_toggle_settings(|| with_app(move |a| a.toggle_settings()));
+    ui.on_mode_picked(|i| with_app(move |a| a.pick_mode(i)));
+    ui.on_mode_save_own(|| with_app(move |a| a.save_own_mode()));
     ui.on_toggle_pin(|| {
-        with_app(|a| {
+        with_app(move |a| {
             a.pinned = !a.pinned;
             a.ui().set_pinned(a.pinned);
         })
     });
     ui.on_hide_window(|| {
-        with_app(|a| {
+        with_app(move |a| {
             if a.voice.is_some() || a.busy {
                 return a.close_pressed();
             }
             a.hide_window();
         })
     });
-    ui.on_escape_pressed(|| with_app(|a| a.close_pressed()));
+    ui.on_escape_pressed(|| with_app(move |a| a.close_pressed()));
     // Moving/resizing is done by following the cursor ourselves rather than via the native
     // modal loop, which swallows the mouse-up and leaves the toolkit's buttons unresponsive.
-    ui.on_drag_start(|| with_app(|a| a.drag_start(false)));
-    ui.on_drag_move(|| with_app(|a| a.drag_move()));
-    ui.on_resize_start(|| with_app(|a| a.drag_start(true)));
-    ui.on_resize_move(|| with_app(|a| a.drag_move()));
+    ui.on_drag_start(|| with_app(move |a| a.drag_start(false)));
+    ui.on_drag_move(|| with_app(move |a| a.drag_move()));
+    ui.on_resize_start(|| with_app(move |a| a.drag_start(true)));
+    ui.on_resize_move(|| with_app(move |a| a.drag_move()));
     // settings
-    ui.on_provider_picked(|i| with_app(|a| a.provider_picked(i.max(0) as usize)));
-    ui.on_key_edited(|_| with_app(|a| a.key_edited()));
-    ui.on_key_done(|| with_app(|a| a.key_done()));
+    ui.on_provider_picked(|i| with_app(move |a| a.provider_picked(i.max(0) as usize)));
+    ui.on_key_edited(|_| with_app(move |a| a.key_edited()));
+    ui.on_key_done(|| with_app(move |a| a.key_done()));
     ui.on_open_key_link(|| {
-        with_app(|a| {
+        with_app(move |a| {
             native::open_url(match a.cfg.provider() {
                 Provider::Groq => "https://console.groq.com/keys",
                 _ => "https://aistudio.google.com/app/apikey",
             })
         })
     });
-    ui.on_model_picked(|| with_app(|a| a.model_picked()));
-    ui.on_custom_url_done(|| with_app(|a| a.custom_url_done()));
-    ui.on_custom_model_picked(|| with_app(|a| a.custom_model_picked()));
+    ui.on_model_picked(|| with_app(move |a| a.model_picked()));
+    ui.on_custom_url_done(|| with_app(move |a| a.custom_url_done()));
+    ui.on_custom_model_picked(|| with_app(move |a| a.custom_model_picked()));
     ui.on_cli_model_picked(|i| {
-        with_app(|a| {
+        with_app(move |a| {
             let p = a.cfg.provider();
             let (list, _) = a.cfg.cli_models(p);
             let m = list.get(i.max(0) as usize).copied().unwrap_or(list[0]).to_string();
@@ -5592,15 +6044,15 @@ fn main() {
             }
         })
     });
-    ui.on_auto_switch_changed(|| with_app(|a| a.auto_switch_changed()));
-    ui.on_key_mode_picked(|smart| with_app(|a| a.set_key_mode(smart)));
+    ui.on_auto_switch_changed(|| with_app(move |a| a.auto_switch_changed()));
+    ui.on_key_mode_picked(|smart| with_app(move |a| a.set_key_mode(smart)));
     ui.on_explain_done(|| {
-        with_app(|a| {
+        with_app(move |a| {
             a.smart_explain = false;
             a.ui().set_smart_explain(false);
         })
     });
-    ui.on_hotkey_key(|i, t, c, al, s, m| with_app(|a| a.hotkey_key(i.max(0) as usize, &t, c, al, s, m)));
+    ui.on_hotkey_key(|i, t, c, al, s, m| with_app(move |a| a.hotkey_key(i.max(0) as usize, &t, c, al, s, m)));
     ui.on_hotkey_cancelled({
         let weak = ui.as_weak();
         move || {
@@ -5609,22 +6061,22 @@ fn main() {
             }
         }
     });
-    ui.on_reset_hotkeys(|| with_app(|a| a.reset_hotkeys()));
-    ui.on_stt_get(|| with_app(|a| a.stt_get()));
+    ui.on_reset_hotkeys(|| with_app(move |a| a.reset_hotkeys()));
+    ui.on_stt_get(|| with_app(move |a| a.stt_get()));
     ui.on_voice_modes_changed(|| {
-        let _ = slint::invoke_from_event_loop(|| with_app(|a| a.voice_modes_changed()));
+        let _ = slint::invoke_from_event_loop(|| with_app(move |a| a.voice_modes_changed()));
     });
-    ui.on_wake_record(|| with_app(|a| a.wake_setup_open()));
+    ui.on_wake_record(|| with_app(move |a| a.wake_setup_open()));
     ui.on_mascot_picked(|k| {
         let _ = slint::invoke_from_event_loop(move || {
-            with_app(|a| {
+            with_app(move |a| {
                 a.cfg.mascot = Some(k.clamp(0, 7) as u8);
                 a.save_now();
             })
         });
     });
     ui.on_memory_add(|t| {
-        with_app(|a| {
+        with_app(move |a| {
             a.memory.remember(&t);
             a.ui().set_memory_new("".into());
             a.fill_memory_ui();
@@ -5633,46 +6085,46 @@ fn main() {
     ui.on_memory_edit(|k, i, t| {
         let t = t.to_string();
         // the list is rebuilt after the edit: not from inside the field's own callback
-        let _ = slint::invoke_from_event_loop(move || with_app(|a| {
+        let _ = slint::invoke_from_event_loop(move || with_app(move |a| {
             a.memory.edit(k, i, &t);
             a.fill_memory_ui();
         }));
     });
     ui.on_memory_delete(|k, i| {
-        let _ = slint::invoke_from_event_loop(move || with_app(|a| {
+        let _ = slint::invoke_from_event_loop(move || with_app(move |a| {
             a.memory.delete(k, i);
             a.fill_memory_ui();
         }));
     });
-    ui.on_memory_clear(|| with_app(|a| {
+    ui.on_memory_clear(|| with_app(move |a| {
         a.memory.clear_everything();
         a.fill_memory_ui();
     }));
     // deferred: the key field also loses its focus while the app itself redraws the rows
     ui.on_hotkey_capture(|on| {
-        let _ = slint::invoke_from_event_loop(move || with_app(|a| a.hotkey_capture(on)));
+        let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.hotkey_capture(on)));
     });
-    ui.on_style_picked(|i| with_app(|a| a.style_picked(i.max(0) as usize)));
-    ui.on_prompt_saved(|| with_app(|a| a.prompt_saved()));
-    ui.on_theme_picked(|i| with_app(|a| a.theme_picked(i.max(0) as usize)));
-    ui.on_accent_picked(|name| with_app(|a| a.pick_accent(&name)));
-    ui.on_custom_color_picked(|c| with_app(|a| a.custom_color_picked(c)));
-    ui.on_custom_text_edited(|t| with_app(|a| a.custom_text_edited(&t)));
-    ui.on_opacity_changed(|v| with_app(|a| a.set_opacity(v)));
-    ui.on_text_scale_changed(|i| with_app(|a| a.set_text_scale_index(i.max(0) as usize)));
-    ui.on_overlay_changed(|| with_app(|a| a.overlay_changed()));
-    ui.on_setting_changed(|| with_app(|a| a.setting_changed()));
-    ui.on_check_updates(|| with_app(|a| a.check_updates()));
-    ui.on_toggle_lang(|| with_app(|a| a.toggle_language()));
+    ui.on_style_picked(|i| with_app(move |a| a.style_picked(i.max(0) as usize)));
+    ui.on_prompt_saved(|| with_app(move |a| a.prompt_saved()));
+    ui.on_theme_picked(|i| with_app(move |a| a.theme_picked(i.max(0) as usize)));
+    ui.on_accent_picked(|name| with_app(move |a| a.pick_accent(&name)));
+    ui.on_custom_color_picked(|c| with_app(move |a| a.custom_color_picked(c)));
+    ui.on_custom_text_edited(|t| with_app(move |a| a.custom_text_edited(&t)));
+    ui.on_opacity_changed(|v| with_app(move |a| a.set_opacity(v)));
+    ui.on_text_scale_changed(|i| with_app(move |a| a.set_text_scale_index(i.max(0) as usize)));
+    ui.on_overlay_changed(|| with_app(move |a| a.overlay_changed()));
+    ui.on_setting_changed(|| with_app(move |a| a.setting_changed()));
+    ui.on_check_updates(|| with_app(move |a| a.check_updates()));
+    ui.on_toggle_lang(|| with_app(move |a| a.toggle_language()));
     ui.on_exit_app(|| {
-        with_app(|a| a.close_settings());
+        with_app(move |a| a.close_settings());
         let _ = slint::quit_event_loop();
     });
-    ui.on_uninstall_ask(|| with_app(|a| a.uninstall_ask()));
-    ui.on_uninstall_cancel(|| with_app(|a| a.uninstall_cancel()));
-    ui.on_uninstall_confirm(|| with_app(|a| a.uninstall_confirmed()));
+    ui.on_uninstall_ask(|| with_app(move |a| a.uninstall_ask()));
+    ui.on_uninstall_cancel(|| with_app(move |a| a.uninstall_cancel()));
+    ui.on_uninstall_confirm(|| with_app(move |a| a.uninstall_confirmed()));
     ui.window().on_close_requested(|| {
-        with_app(|a| {
+        with_app(move |a| {
             if a.ui().get_settings_open() {
                 a.close_settings();
             }
@@ -5691,7 +6143,7 @@ fn main() {
             log_err(&format!("hotkeys not registered: {:?}", a.hot_failed));
             let keys: Vec<String> = a.hot_failed.iter().map(|&i| a.cfg.hotkeys().get(i).to_string()).collect();
             let text = i18n::trf("Клавиши {keys} заняты другой программой (может, запущена вторая копия Nortex). Настройки → Клавиши", &[("keys", &keys.join(", "))]);
-            Timer::single_shot(Duration::from_millis(1500), move || with_app(|a| a.flash_pill(&text)));
+            Timer::single_shot(Duration::from_millis(1500), move || with_app(move |a| a.flash_pill(&text)));
         }
         a.refresh_keys_ui();
         a.fill_news();
@@ -5740,7 +6192,7 @@ fn main() {
         let id = ev.id;
         let pressed = ev.state == HotKeyState::Pressed;
         let _ = slint::invoke_from_event_loop(move || {
-            with_app(|a| {
+            with_app(move |a| {
                 if let Some(&slot) = a.hot_ids.get(&id) {
                     a.on_hotkey(slot, pressed);
                 }
@@ -5748,17 +6200,18 @@ fn main() {
         });
     }));
     // once the windows are up
-    Timer::single_shot(Duration::from_millis(1500), || with_app(|a| a.apply_voice_modes()));
+    Timer::single_shot(Duration::from_millis(1500), || with_app(move |a| a.apply_voice_modes()));
+    Timer::single_shot(Duration::from_millis(2500), || with_app(move |a| a.restore_reminders()));
     TrayIconEvent::set_event_handler(Some(|ev: TrayIconEvent| {
         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
-            let _ = slint::invoke_from_event_loop(|| with_app(|a| a.tray_open()));
+            let _ = slint::invoke_from_event_loop(|| with_app(move |a| a.tray_open()));
         }
     }));
     MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
         if ev.id == open_id {
-            let _ = slint::invoke_from_event_loop(|| with_app(|a| a.tray_open()));
+            let _ = slint::invoke_from_event_loop(|| with_app(move |a| a.tray_open()));
         } else if ev.id == settings_id {
-            let _ = slint::invoke_from_event_loop(|| with_app(|a| a.tray_settings()));
+            let _ = slint::invoke_from_event_loop(|| with_app(move |a| a.tray_settings()));
         } else if ev.id == quit_id {
             let _ = slint::quit_event_loop();
         }
@@ -5772,7 +6225,7 @@ fn main() {
                 match update::check() {
                     Ok(Some(rel)) => {
                         let _ = slint::invoke_from_event_loop(move || {
-                            with_app(|a| {
+                            with_app(move |a| {
                                 if a.news_pending {
                                     a.update = Some(rel); // shown after the "what's new" strip
                                 } else {
@@ -5812,6 +6265,9 @@ fn main() {
         demo::run(std::path::PathBuf::from(dir));
     }
 
+    #[cfg(feature = "lab")]
+    lab::serve();
+
     slint::run_event_loop_until_quit().expect("event loop");
     llm::claude_spare_stop();
 }
@@ -5845,12 +6301,47 @@ struct Ear {
     ticks: u32,
     /// open listening while sound plays: the name was just said alone, the next phrase is the request
     name_at: Option<Instant>,
+    /// the assistant's name, as the owner chose it
+    name: String,
+    spot: Spot,
+}
+
+/// The name looked for in the last seconds of sound again and again: music or a video never pauses,
+/// so the phrase said over it has no end of its own.
+#[derive(Default)]
+struct Spot {
+    ring: Vec<i16>,
+    polled: Option<Instant>,
+    busy: bool,
+    /// the name was found: since when; the sound is kept from then on
+    since: Option<Instant>,
+    /// the request as heard last time: the same twice means it is complete
+    last: String,
+    /// an answer about older sound is not taken
+    seq: u64,
+}
+
+impl Spot {
+    const KEEP: usize = voice::RATE as usize * 3;
+    const LONGEST: usize = voice::RATE as usize * 10;
+
+    fn feed(&mut self, sound: &[i16]) {
+        self.ring.extend_from_slice(sound);
+        let max = if self.since.is_some() { Self::LONGEST } else { Self::KEEP };
+        let extra = self.ring.len().saturating_sub(max);
+        self.ring.drain(..extra);
+    }
+
+    fn reset(&mut self) {
+        let seq = self.seq + 1;
+        *self = Spot { seq, ..Default::default() };
+    }
 }
 
 impl Ear {
     fn learn_name(&mut self) {
         let Some(f) = self.heard_name.take() else { return };
-        if let EarState::Waiting(p) | EarState::Request(p, _) = &mut self.state {
+        if let EarState::Waiting(Some(p)) | EarState::Request(Some(p), _) = &mut self.state {
             p.learn(f);
             if let Err(e) = p.save(&config::data_dir()) {
                 log_err(&format!("wake profile: {e}"));
@@ -5863,9 +6354,11 @@ impl Ear {
 enum EarState {
     /// recording the name: what has been recorded so far
     Learning { name: String, got: Vec<wake::Features> },
-    Waiting(wake::Profile),
+    /// waiting for the name; the owner's recordings of it, when there are any (it is found in the
+    /// recognised words without them)
+    Waiting(Option<wake::Profile>),
     /// the name was heard: the next phrase is the request
-    Request(wake::Profile, Instant),
+    Request(Option<wake::Profile>, Instant),
     /// every phrase counts, no name needed (the right Shift tapped once)
     Open,
 }
@@ -5875,16 +6368,19 @@ impl App {
         let name_on = self.cfg.voice_name;
         match self.ear.as_ref().map(|e| matches!(e.state, EarState::Open)) {
             // open listening off: back to waiting for the name, when that way is on
-            Some(true) => match wake::Profile::load(&config::data_dir()).filter(|_| name_on) {
-                Some(p) => {
+            Some(true) => {
+                let profile = wake::Profile::load(&config::data_dir());
+                if name_on && (profile.is_some() || local_stt::available_now()) {
+                    let name = profile.as_ref().map_or("Минти".to_string(), |p| p.name.clone());
                     if let Some(ear) = self.ear.as_mut() {
-                        ear.state = EarState::Waiting(p.clone());
+                        ear.state = EarState::Waiting(profile);
                         ear.follow = None;
                     }
-                    self.flash_pill(&format!("Слушаю только после «{}»", p.name));
+                    self.flash_pill(&format!("Слушаю только после «{name}»"));
+                } else {
+                    self.ear_off()
                 }
-                None => self.ear_off(),
-            },
+            }
             // waiting for the name: a tap opens the listening
             Some(false) => {
                 if let Some(ear) = self.ear.as_mut() {
@@ -5936,11 +6432,16 @@ impl App {
                 system::watch_output();
                 local_stt::preload();
                 system::load_start_apps();
-                self.ear = Some(Ear { rec: Some(rec), cut: wake::Segmenter::new(), state, follow: None, heard_name: None, mic_busy: false, ticks: 0, name_at: None });
+                let name = match &state {
+                    EarState::Waiting(Some(p)) | EarState::Request(Some(p), _) => p.name.clone(),
+                    EarState::Learning { name, .. } => name.clone(),
+                    _ => wake::Profile::load(&config::data_dir()).map_or("Минти".into(), |p| p.name),
+                };
+                self.ear = Some(Ear { rec: Some(rec), cut: wake::Segmenter::new(), state, follow: None, heard_name: None, mic_busy: false, ticks: 0, name_at: None, name, spot: Spot::default() });
                 if let Some(t) = &self.tray {
                     let _ = t.set_tooltip(Some(i18n::tr("Nortex Assist · слушаю")));
                 }
-                self.ear_timer.start(TimerMode::Repeated, Duration::from_millis(100), || with_app(|a| a.ear_tick()));
+                self.ear_timer.start(TimerMode::Repeated, Duration::from_millis(100), || with_app(move |a| a.ear_tick()));
                 // no speech model yet: once a run, say where to get it
                 static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if local_stt::library() && !local_stt::available_now() && !TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -5963,9 +6464,9 @@ impl App {
             t.set_dark(self.dark);
             set_custom_theme(&t, self.cfg.custom_rgb());
             t.set_accent_name(self.cfg.accent().into());
-            w.on_record(|name| with_app(|a| a.wake_record(&name)));
+            w.on_record(|name| with_app(move |a| a.wake_record(&name)));
             w.on_cancel(|| {
-                let _ = slint::invoke_from_event_loop(|| with_app(|a| a.wake_setup_close()));
+                let _ = slint::invoke_from_event_loop(|| with_app(move |a| a.wake_setup_close()));
             });
             self.wake_setup = Some(w);
         }
@@ -6048,7 +6549,12 @@ impl App {
                             ear.rec = Some(rec);
                             system::watch_output();
                         }
-                        Err(e) => log_err(&format!("microphone after the game: {e}")),
+                        Err(e) => {
+                            log_err(&format!("microphone after the game: {e}"));
+                            self.live_heard = None;
+                            self.put_card(2, "Микрофон пока недоступен. Пробую снова", "");
+                            self.card_timer(6);
+                        }
                     }
                 }
                 if self.ear.is_some() {
@@ -6064,6 +6570,13 @@ impl App {
         let Some(ear) = self.ear.as_mut() else { return self.ear_timer.stop() };
         let sound = ear.rec.as_ref().map(|r| r.take()).unwrap_or_default();
         ear.ticks += 1;
+        // the microphone did not open after a game: tried again every 5 s, told once
+        if ear.rec.is_none() && !command::GAMING.load(std::sync::atomic::Ordering::SeqCst) && ear.ticks % 50 == 0 {
+            if let Ok(rec) = voice::Recorder::stream() {
+                ear.rec = Some(rec);
+                system::watch_output();
+            }
+        }
         if ear.ticks % 20 == 1 {
             let now = voice::mic_busy_elsewhere();
             if now != ear.mic_busy {
@@ -6071,41 +6584,51 @@ impl App {
             }
             ear.mic_busy = now;
         }
-        let recognizing = self.ear_busy.is_some_and(|t| t.elapsed() < Duration::from_secs(10));
         if busy || ear.mic_busy || command::GAMING.load(std::sync::atomic::Ordering::SeqCst) {
             ear.cut = wake::Segmenter::new();
-            return self.mascot_apply(if recognizing { 3 } else { 0 }, 0.0);
+            // a call or a game began right after the name: it is not waited for
+            if let EarState::Request(p, since) = &ear.state {
+                if !busy && since.elapsed() > Duration::from_secs(7) {
+                    ear.heard_name = None;
+                    ear.state = EarState::Waiting(p.clone());
+                }
+            }
+            // the recording itself moves the mascot
+            return if busy { () } else { self.mascot_apply(0.0) };
         }
-        // a pause of 0.6 s ends a phrase said to the assistant (0.2 s while waiting for the name)
-        ear.cut.pause = if matches!(ear.state, EarState::Request(..) | EarState::Open) { 60 } else { 20 };
+        // a pause of 0.9 s ends a phrase said to the assistant (0.4 s while waiting for the name)
+        ear.cut.pause = if matches!(ear.state, EarState::Request(..) | EarState::Open) { 45 } else { 20 };
         let phrases = ear.cut.feed(&sound);
-        let open = matches!(ear.state, EarState::Open);
-        let listening = matches!(ear.state, EarState::Request(..)) || ear.follow.is_some_and(|(until, left)| left > 0 && Instant::now() < until);
+        // over music or a video: the name is looked for in the last seconds, without waiting for a pause
+        let spotting = matches!(ear.state, EarState::Waiting(_) | EarState::Open) && local_stt::available() && system::output_recent(1200);
+        if !spotting || !phrases.is_empty() {
+            if ear.spot.since.is_none() {
+                ear.spot.reset();
+            }
+        } else if ear.cut.speech_ms() > 700 || ear.spot.since.is_some() {
+            ear.spot.feed(&sound);
+        }
+        let poll = !ear.spot.busy && ear.spot.ring.len() > voice::RATE as usize && ear.spot.polled.map_or(true, |t| t.elapsed() > Duration::from_millis(700));
+        if poll {
+            ear.spot.busy = true;
+            ear.spot.polled = Some(Instant::now());
+            let (ring, seq) = (ear.spot.ring.clone(), ear.spot.seq);
+            std::thread::spawn(move || {
+                let text = local_stt::transcribe(&ring).and_then(|r| r.ok()).unwrap_or_default();
+                let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.ear_spotted(text, seq)));
+            });
+        }
+        let phrases = if ear.spot.since.is_some() { Vec::new() } else { phrases };
         let speaking = ear.cut.speaking();
-        let state = if (open || listening) && speaking {
-            2
-        } else if recognizing {
-            3
-        } else if open {
-            1
-        } else if listening {
-            2
-        } else {
-            0
-        };
         // how loud: the ring around the "N" breathes with the voice
         let level = if sound.is_empty() { 0.0 } else { ((sound.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / sound.len() as f64).sqrt() / 3000.0).min(1.0) as f32 };
-        let named = matches!(ear.state, EarState::Request(..));
-        if named || (state == 2 && speaking) {
-            self.mascot_seen = Instant::now();
-        }
         let level = if speaking { level } else { 0.0 };
         if matches!(ear.state, EarState::Learning { .. }) {
             if let Some(w) = &self.wake_setup {
                 w.set_level(level);
             }
         } else {
-            self.mascot_apply(state, level);
+            self.mascot_apply(level);
         }
         let Some(ear) = self.ear.as_mut() else { return };
         if let EarState::Request(p, since) = &ear.state {
@@ -6122,7 +6645,7 @@ impl App {
 
     fn ear_phrase(&mut self, sound: Vec<i16>) {
         // "да" is short: too short for the usual "is it speech" check
-        let confirming = self.confirm.is_some();
+        let confirming = self.asking();
         // while Whisper listens to it: the connection kept, the window read
         if self.ear.as_ref().is_some_and(|e| !matches!(e.state, EarState::Learning { .. })) {
             llm::warm_up(&self.cfg);
@@ -6153,7 +6676,7 @@ impl App {
                 if let Err(e) = profile.save(&config::data_dir()) {
                     log_err(&format!("wake profile: {e}"));
                 }
-                ear.state = EarState::Waiting(profile);
+                ear.state = EarState::Waiting(Some(profile));
                 // the name recorded: listening by the name is on from now on
                 self.cfg.voice_name = true;
                 self.save_now();
@@ -6163,7 +6686,16 @@ impl App {
                 }
                 self.flash_pill(&format!("Готово. Скажи «{name}» и говори"));
             }
-            EarState::Waiting(p) => {
+            // the words tell the name (recognised here, on the computer), the recordings only help
+            EarState::Waiting(p) if local_stt::available() => {
+                if !confirming && voice::is_silent(&sound) {
+                    return;
+                }
+                let p = p.clone();
+                self.ear_judge(sound, p);
+            }
+            EarState::Waiting(None) => {}
+            EarState::Waiting(Some(p)) => {
                 let (_, max) = p.score(&[]);
                 let (d, cut) = p.find(&sound);
                 // only the numbers, to tune the strictness
@@ -6183,10 +6715,10 @@ impl App {
                     // "Минти, открой …" in one breath: the rest is the request
                     let rest = sound[cut.min(sound.len())..].to_vec();
                     if !voice::is_silent(&rest) {
-                        ear.state = EarState::Waiting(p);
+                        ear.state = EarState::Waiting(Some(p));
                         return self.voice_from_ear(rest);
                     }
-                    ear.state = EarState::Request(p, Instant::now());
+                    ear.state = EarState::Request(Some(p), Instant::now());
                     self.voice_id += 1; // an older message must not close this one
                     self.show_pill(0, "");
                 }
@@ -6205,9 +6737,14 @@ impl App {
                         crate::logging::trace("после имени — фраза в распознавание");
                         return self.voice_from_ear(sound);
                     }
+                    if local_stt::available() {
+                        let p = wake::Profile::load(&config::data_dir());
+                        return self.ear_judge(sound, p);
+                    }
                     let secs = sound.len() as f32 / voice::RATE as f32;
                     let Some(p) = wake::Profile::load(&config::data_dir()) else {
                         crate::logging::trace(&format!("пропущено {secs:.1} с звука: играет звук, имя не записано"));
+                        self.deaf_hint("Играет звук, поэтому не слышу. Держи правый Shift или скачай распознавание речи в разделе «Голос и помощник»");
                         return;
                     };
                     let (_, max) = p.score(&[]);
@@ -6246,6 +6783,161 @@ impl App {
         }
     }
 
+    /// A phrase while only the name counts: turned into words on this computer and dropped unless
+    /// the name is in it (or it follows an action). Nothing of it leaves the computer before that.
+    fn ear_judge(&mut self, sound: Vec<i16>, profile: Option<wake::Profile>) {
+        let playing = system::output_recent(1200);
+        let name = self.ear.as_ref().map_or("Минти".to_string(), |e| e.name.clone());
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let voice = profile.map(|p| {
+                let (_, max) = p.score(&[]);
+                let (d, cut) = p.find(&sound);
+                (d <= max, cut.min(sound.len()))
+            });
+            let mut text = local_stt::transcribe(&sound).and_then(|r| r.ok()).unwrap_or_default();
+            // a request without the name: the recogniser may have swallowed it. The same a little
+            // slower: another chance (58 of 60 phrases instead of 56, no new false ones)
+            if sound.len() < voice::RATE as usize * 7 && name::find(&text, &name, playing).is_none() && (command::asks(&text) || command::parse_all(&text).is_some()) {
+                let again = local_stt::transcribe(&voice::slower(&sound, 0.92)).and_then(|r| r.ok()).unwrap_or_default();
+                if name::find(&again, &name, playing).is_some() {
+                    crate::logging::trace(&format!("  второй раз медленнее: «{text}» → «{again}»"));
+                    text = again;
+                }
+            }
+            if name::find(&text, &name, playing).is_some() && command::for_site(&text) {
+                tabs::note_front();
+            }
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.ear_judged(text, sound, voice, playing, t0)));
+        });
+    }
+
+    fn ear_judged(&mut self, text: String, sound: Vec<i16>, voice: Option<(bool, usize)>, playing: bool, t0: Instant) {
+        if self.voice.is_some() || t0.elapsed() >= flow::RECOGNISE_MAX {
+            return;
+        }
+        let Some(ear) = self.ear.as_mut() else { return };
+        let hit = name::find(&text, &ear.name, playing);
+        let by_voice = voice.is_some_and(|v| v.0);
+        crate::logging::trace(&format!("имя? «{text}» за {} мс: {}{}", t0.elapsed().as_millis(), hit.as_ref().map_or("нет".into(), |h| format!("похоже ({:.1})", h.dist)), if by_voice { ", голос похож" } else { "" }));
+        if let Some(h) = hit.filter(|h| h.strong() || by_voice || command::asks(&h.rest) || command::parse_all(&h.rest).is_some()) {
+            return self.ear_named(h.rest);
+        }
+        // the owner's recordings say it is the name, the words do not: the rest of the sound is the request
+        if let Some((true, cut)) = voice {
+            let rest = sound[cut..].to_vec();
+            return if voice::is_silent(&rest) { self.ear_named(String::new()) } else { self.voice_from_ear(rest) };
+        }
+        // a command, but over a video it counts only after the name; the sound, a pause, the next
+        // track do no harm even if it was the video that said it
+        let over = playing && matches!(ear.state, EarState::Open) && !self.asking();
+        let ready = if over { command::parse_all(&text) } else { None };
+        if ready.as_ref().is_some_and(|c| command::harmless(c, &text)) {
+            crate::logging::trace("  поверх звука без имени: безобидное, выполняю");
+            self.voice_id += 1; // an older message must not close this one
+            return self.ear_command(text);
+        }
+        if ready.is_some() {
+            let name = self.ear.as_ref().map_or(String::new(), |e| e.name.clone());
+            return self.deaf_hint(&format!("Играет звук — начинай с «{name}» или держи правый Shift"));
+        }
+        let follow = self.ear.as_ref().and_then(|e| e.follow).filter(|(until, left)| *left > 0 && Instant::now() < *until);
+        if let Some((until, left)) = follow.filter(|_| !playing || self.asking()) {
+            if let Some(ear) = self.ear.as_mut() {
+                ear.follow = Some((until, left - 1));
+            }
+            self.ear_text(text);
+        }
+    }
+
+    /// Why nothing is done while something plays: told, but not over and over.
+    fn deaf_hint(&mut self, text: &str) {
+        thread_local!(static AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) });
+        if AT.get().is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+            AT.set(Some(Instant::now()));
+            self.flash_pill(text);
+        }
+    }
+
+    /// The name was said: with the request after it, or alone (then the next phrase is the request).
+    fn ear_named(&mut self, rest: String) {
+        let Some(ear) = self.ear.as_mut() else { return };
+        ear.spot.reset();
+        ear.cut = wake::Segmenter::new();
+        self.voice_id += 1; // an older message must not close this one
+        if rest.chars().any(char::is_alphanumeric) {
+            ear.follow = None;
+            ear.name_at = None;
+            if let EarState::Request(p, _) = &ear.state {
+                ear.state = EarState::Waiting(p.clone());
+            }
+            // said to the assistant by name, but not a request by the look of it: the AI decides
+            if command::parse_all(&rest).is_none() && !command::looks_addressed(&rest) && !self.asking() {
+                self.phrase += 1;
+                self.live_heard = Some((rest.clone(), Instant::now()));
+                return self.ask_to_act(rest, true);
+            }
+            return self.ear_command(rest);
+        }
+        match &ear.state {
+            EarState::Waiting(p) => ear.state = EarState::Request(p.clone(), Instant::now()),
+            _ => ear.name_at = Some(Instant::now()),
+        }
+        llm::warm_up(&self.cfg);
+        screen::prefetch(screen::foreground());
+        self.show_pill(0, "");
+    }
+
+    /// Words heard without the key and meant for the assistant: the same way as said with the key.
+    fn ear_command(&mut self, text: String) {
+        self.voice_id += 1;
+        let id = self.voice_id;
+        self.voice = Some(VoiceRun { rec: None, started: Instant::now(), popup: true, by_key: false, command: true, selection: Arc::default(), transcribing: true, id });
+        self.voice_done(id, Ok(text));
+    }
+
+    /// The last seconds of sound in words: the name in them, and whether the request after it is complete.
+    fn ear_spotted(&mut self, text: String, seq: u64) {
+        let busy = self.voice.is_some();
+        let Some(ear) = self.ear.as_mut() else { return };
+        if seq != ear.spot.seq {
+            return;
+        }
+        ear.spot.busy = false;
+        if busy {
+            return ear.spot.reset();
+        }
+        let hit = name::find(&text, &ear.name, true);
+        let ready = hit.as_ref().and_then(|h| command::ready_start(&h.rest));
+        let waited = ear.spot.since.map_or(0.0, |t| t.elapsed().as_secs_f32());
+        let Some(h) = hit.filter(|h| h.strong() || ready.is_some()) else {
+            // the name went out of the words again: it was not it
+            if waited > 6.0 {
+                ear.spot.reset();
+            }
+            return;
+        };
+        if ear.spot.since.is_none() {
+            crate::logging::trace(&format!("имя поверх звука: «{text}»"));
+            ear.spot.since = Some(Instant::now());
+            ear.name_at = Some(Instant::now());
+            self.guard_start();
+        }
+        let Some(ear) = self.ear.as_mut() else { return };
+        let said = ready.clone().unwrap_or(h.rest);
+        let same = !said.is_empty() && said == ear.spot.last;
+        ear.spot.last = said.clone();
+        if same || (waited > 8.0 && !said.is_empty()) {
+            ear.name_at = None;
+            crate::logging::trace(&format!("поверх звука сказано: «{said}»"));
+            return self.ear_named(said);
+        }
+        if waited > 6.0 && said.is_empty() {
+            ear.name_at = None;
+            ear.spot.reset();
+        }
+    }
+
     fn card_drag(&mut self, dx: f32, dy: f32) {
         let Some(p) = &self.pill else { return };
         let Some(h) = hwnd_of(p.window()) else { return };
@@ -6272,7 +6964,8 @@ impl App {
             d.window().set_position(slint::PhysicalPosition::new(cx + m, cy + m));
             let _ = d.show();
             // the pointer is followed only while there is something to show
-            self.mascot_timer.start(TimerMode::Repeated, Duration::from_millis(33), || with_app(|a| a.mascot_follow()));
+            self.mascot_timer.start(TimerMode::Repeated, Duration::from_millis(33), || with_app(move |a| a.mascot_follow()));
+            self.raise_soon();
         }
         self.place_ear_dot();
     }
@@ -6285,10 +6978,14 @@ impl App {
     }
 
     fn mascot_follow(&mut self) {
-        let busy = self.ear_busy.is_some_and(|t| t.elapsed() < Duration::from_secs(10));
-        if self.voice.is_none() && !busy && self.mascot_seen.elapsed() > Duration::from_millis(700) {
+        if self.facts().mascot().is_none() && self.mascot_seen.elapsed() > Duration::from_millis(700) {
             self.mascot_hide();
             return self.guide_sync();
+        }
+        // a tooltip or somebody's window over it: up again at once
+        self.mascot_steps = self.mascot_steps.wrapping_add(1);
+        if self.mascot_steps % 3 == 0 {
+            self.keep_on_top();
         }
         self.place_ear_dot();
     }
@@ -6297,7 +6994,7 @@ impl App {
         let Some(d) = self.ear_dot.as_ref().filter(|d| d.window().is_visible()) else { return };
         let Some(h) = hwnd_of(d.window()) else { return };
         // clicks go through it, and it never takes the focus
-        native::set_click_through(h);
+        native::overlay_style(h, true);
         let (cx, cy) = native::cursor_pos();
         let wa = native::work_area_at(cx, cy);
         let scale = d.window().scale_factor();
@@ -6337,30 +7034,148 @@ impl App {
         d.set_quiet(self.cfg.overlay_mode);
     }
 
-    /// What the mascot by the pointer shows now. `base`: 2 hears a phrase, 3 works the words out.
-    fn mascot_apply(&mut self, base: i32, level: f32) {
-        let recording = self.voice.as_ref().is_some_and(|v| v.popup && !v.transcribing);
-        let transcribing = self.voice.as_ref().is_some_and(|v| v.popup && v.transcribing) || self.ear_busy.is_some_and(|t| t.elapsed() < Duration::from_secs(10));
-        let state = if recording {
-            2
-        } else if transcribing {
-            3
-        } else {
-            base
-        };
-        if state >= 2 {
+    /// What goes on now, as `flow` wants to know it.
+    fn facts(&self) -> flow::Facts {
+        let now = Instant::now();
+        let rec = self.voice.as_ref().filter(|v| !v.transcribing);
+        let ear = self.ear.as_ref();
+        flow::Facts {
+            recording: rec.map(|v| v.started.elapsed()),
+            by_key: rec.is_some_and(|v| v.by_key && v.command),
+            key_up: self.key_up.map(|t| t.elapsed()),
+            recognising: self.voice.as_ref().filter(|v| v.transcribing).map(|v| v.started.elapsed()).or(self.ear_busy.map(|t| t.elapsed())),
+            dictation: self.voice.as_ref().is_some_and(|v| !v.popup),
+            working: self.work_since.map(|t| t.elapsed()),
+            long_work: study::running() || self.task_bg.is_some(),
+            ear_on: ear.is_some(),
+            named: ear.is_some_and(|e| matches!(&e.state, EarState::Request(_, since) if since.elapsed() < Duration::from_secs(7) || e.cut.speaking()) || e.name_at.is_some_and(|t| t.elapsed() < Duration::from_secs(7))),
+            open: ear.is_some_and(|e| matches!(e.state, EarState::Open) || e.follow.is_some_and(|(until, left)| left > 0 && now < until)),
+            playing: system::output_recent(1200),
+            speech_ms: ear.map_or(0, |e| e.cut.speech_ms()),
+            shown: self.card_visible() || !self.ink.is_empty() || self.labels.is_some() || self.task_win.as_ref().is_some_and(|w| w.window().is_visible()),
+        }
+    }
+
+    /// The mascot by the pointer: there only while it hears the user or works the words out.
+    fn mascot_apply(&mut self, level: f32) {
+        let want = self.facts().mascot();
+        if want.is_some() {
             self.mascot_seen = Instant::now();
         }
         // a pause between two words does not make it blink; one mascot on the screen at a time
+        let by_voice = self.voice.is_some() || self.ear_busy.is_some();
         let lingers = self.mascot_seen.elapsed() < Duration::from_millis(700);
-        if !recording && !transcribing && (!lingers || self.card_visible()) {
+        if !by_voice && (!lingers || self.card_visible()) {
+            return self.mascot_hide();
+        }
+        if want.is_none() && !lingers {
             return self.mascot_hide();
         }
         self.mascot_show();
         self.guide_sync();
         if let Some(d) = &self.ear_dot {
-            d.set_state(state.max(2));
+            if let Some(state) = want {
+                d.set_state(state);
+            }
             d.set_level(level);
+        }
+    }
+
+    // ---------- the guard ----------
+
+    fn guard_start(&mut self) {
+        if !self.guard_timer.running() {
+            self.contested = None;
+            self.guard_timer.start(TimerMode::Repeated, Duration::from_millis(200), || with_app(move |a| a.guard_tick()));
+        }
+    }
+
+    /// Something of ours has just been shown: over the others at once, not at the next tick.
+    fn raise_soon(&mut self) {
+        self.raise_tries = 0;
+        self.guard_start();
+        for ms in [45, 110] {
+            Timer::single_shot(Duration::from_millis(ms), || with_app(move |a| a.keep_on_top()));
+        }
+    }
+
+    /// Five times a second while anything goes on: the rules of `flow` hold whatever went wrong.
+    fn guard_tick(&mut self) {
+        let f = self.facts();
+        if f.recording.is_some() && f.by_key && !command::key_is_held() {
+            self.key_up.get_or_insert_with(Instant::now);
+        } else {
+            self.key_up = None;
+        }
+        let f = self.facts();
+        match f.trouble() {
+            Some(flow::Trouble::KeyLost) => {
+                crate::logging::trace("СТОРОЖ: клавишу отпустили, а Windows не сказала — запись закончена");
+                command::key_forget();
+                self.key_up = None;
+                self.voice_release();
+            }
+            Some(flow::Trouble::RecogniseStuck) => {
+                crate::logging::trace("СТОРОЖ: распознавание зависло — бросаю");
+                log_err("guard: recognition hung");
+                self.ear_busy = None;
+                self.voice_id += 1;
+                self.live_heard = None;
+                let popup = self.voice.as_ref().map_or(true, |v| v.popup);
+                self.voice_problem("Распознавание зависло. Скажи ещё раз", "", popup);
+            }
+            Some(flow::Trouble::ThinkStuck) => {
+                crate::logging::trace("СТОРОЖ: нейросеть молчит слишком долго — бросаю");
+                log_err("guard: the AI has been silent for too long");
+                self.voice_id += 1;
+                self.new_chain();
+                self.live(2, "Нейросеть не ответила. Скажи ещё раз");
+            }
+            None => {}
+        }
+        // nothing to say, but it is still by the pointer: away with it
+        if f.mascot().is_none() && self.mascot_seen.elapsed() > Duration::from_millis(900) {
+            self.mascot_hide();
+        }
+        self.keep_on_top();
+        if self.contested.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) {
+            self.contested = None;
+            self.guard_timer.set_interval(Duration::from_millis(200));
+        }
+        if self.facts().quiet() && !self.ear_dot.as_ref().is_some_and(|d| d.window().is_visible()) {
+            self.guard_timer.stop();
+        }
+    }
+
+    /// Our little windows over all the others, whatever other programs do. Among themselves: a
+    /// drawing, the numbers, the crosses, the Claude Code card, the card, the mascot.
+    fn keep_on_top(&mut self) {
+        let shown = |w: &slint::Window| hwnd_of(w).filter(|_| w.is_visible());
+        // the drawing's window is as big as the screen: only the places with a drawing matter
+        let spots: Vec<_> = self.ink_area.iter().flat_map(|a| self.ink.iter().filter_map(|d| ink::drawing_box(d, a))).collect();
+        let mut ours: Vec<(isize, bool)> = Vec::new();
+        ours.extend(self.ink_win.as_ref().and_then(|w| shown(w.window())).map(|h| (h, true)));
+        let ink_h = ours.first().map(|o| o.0);
+        ours.extend(self.labels_win.as_ref().and_then(|w| shown(w.window())).map(|h| (h, true)));
+        ours.extend(self.ink_closes.iter().filter_map(|w| shown(w.window())).map(|h| (h, false)));
+        ours.extend(self.ink_clear.as_ref().and_then(|w| shown(w.window())).map(|h| (h, false)));
+        ours.extend(self.task_win.as_ref().and_then(|w| shown(w.window())).map(|h| (h, false)));
+        ours.extend(self.pill.as_ref().and_then(|w| shown(w.window())).map(|h| (h, false)));
+        ours.extend(self.ear_dot.as_ref().and_then(|w| shown(w.window())).map(|h| (h, true)));
+        for &(h, through) in &ours {
+            native::overlay_style(h, through);
+        }
+        if !ours.iter().any(|&(h, _)| native::covered(h, (ink_h == Some(h)).then_some(&spots[..]))) {
+            self.raise_tries = 0;
+            return;
+        }
+        if self.contested.replace(Instant::now()).is_none() && self.guard_timer.running() {
+            self.guard_timer.set_interval(Duration::from_millis(40));
+        }
+        // Windows' own notices stand higher than any program's window: no use fighting them
+        self.raise_tries += 1;
+        if self.raise_tries <= 5 || self.raise_tries % 10 == 0 {
+            ours.iter().for_each(|&(h, _)| native::raise(h));
         }
     }
 
@@ -6509,7 +7324,7 @@ impl App {
             let found = files::find(&name, ext_opt, place_opt, &known);
             let res = found.as_ref().ok_or(()).map(|p| files::open_with(p, &with));
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|a| {
+                with_app(move |a| {
                     if a.voice.is_some() || a.voice_id != id {
                         return;
                     }
@@ -6547,13 +7362,14 @@ impl App {
         let session = claudewatch::new_id();
         let (model, task_text, said_s) = (self.cfg.claude_model().to_string(), task.to_string(), said.to_string());
         self.live(0, "Claude берётся за задачу…");
+        self.card_task = true;
         self.acted(said, "делаю эту задачу в фоне (Claude Code), результат будет позже");
         self.task_bg = Some(said.to_string());
         self.task_files.clear();
         self.task_begin(session.clone(), task);
         std::thread::spawn(move || {
             let res = command::run_task(&task_text, &model, &session);
-            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.task_finished(session, said_s, res)));
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.task_finished(session, said_s, res)));
         });
     }
 
@@ -6589,16 +7405,21 @@ impl App {
                 let summary = md::plain(words.trim());
                 let summary: String = if summary.chars().count() > 400 { summary.chars().take(397).collect::<String>() + "…" } else { summary };
                 let hint = if made.is_empty() { String::new() } else { "\n«Открой его» — открою, «запусти его» — запущу".to_string() };
-                self.voice_id += 1;
-                self.live_heard = Some((said.clone(), Instant::now()));
-                self.live(3, &format!("✓ Готово: {summary}{hint}"));
+                let card = format!("✓ Готово: {summary}{hint}");
+                let heard = said.clone();
+                self.when_free(move |a| {
+                    a.live_heard = Some((heard, Instant::now()));
+                    a.live(3, &card);
+                });
                 let files: Vec<String> = made.iter().map(|p| p.display().to_string()).collect();
                 self.acted(&said, &format!("задача сделана: {summary}. Файлы: {}", if files.is_empty() { "-".into() } else { files.join(" | ") }));
             }
             Err(e) => {
-                self.voice_id += 1;
-                self.live_heard = Some((said.clone(), Instant::now()));
-                self.live(2, &format!("Задача не сделана: {e}"));
+                let (card, heard) = (format!("Задача не сделана: {e}"), said.clone());
+                self.when_free(move |a| {
+                    a.live_heard = Some((heard, Instant::now()));
+                    a.live(2, &card);
+                });
                 self.acted(&said, &format!("задача не получилась: {e}"));
             }
         }
@@ -6607,6 +7428,7 @@ impl App {
     /// A phrase without the name: recognised quietly, and dropped unless it is meant for us.
     fn follow_up(&mut self, sound: Vec<i16>) {
         self.ear_busy = Some(Instant::now());
+        self.guard_start();
         let cfg = self.cfg.clone();
         std::thread::spawn(move || {
             let t0 = Instant::now();
@@ -6614,8 +7436,16 @@ impl App {
             if let Err(e) = &res {
                 crate::logging::trace(&format!("не распознано за {} мс: {e}", t0.elapsed().as_millis()));
             }
+            // "найди …", "включи …": on the site in front, whichever it is
+            if res.as_ref().is_ok_and(|t| command::for_site(t)) {
+                tabs::note_front();
+            }
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|a| {
+                with_app(move |a| {
+                    // hung, and already told about: too late to act on it
+                    if t0.elapsed() >= flow::RECOGNISE_MAX {
+                        return;
+                    }
                     a.ear_busy = None;
                     let text = match res {
                         Ok(t) => t,
@@ -6627,35 +7457,45 @@ impl App {
                             return;
                         }
                     };
-                    if a.voice.is_some() || a.ear.is_none() || text.trim().is_empty() {
-                        return;
-                    }
-                    let text = a.own_words(text);
-                    if a.chain_words(&text) {
-                        return;
-                    }
-                    // not one of the ready commands: the AI tells a request from talk in the room
-                    if command::parse(&text).is_none() && !command::is_screen_task(&text) && a.confirm.is_none() && a.label_number(&text).is_none() {
-                        crate::logging::trace("");
-                        crate::logging::trace(&format!("ФРАЗА без Shift «{text}» → к нейросети"));
-                        a.live_heard = Some((text.clone(), Instant::now()));
-                        // an answer to the assistant's own question is meant for it
-                        let answering = a.asked.is_some_and(|t| t.elapsed() < Duration::from_secs(90));
-                        // right after an action a phrase is likely a correction: the AI decides
-                        let following = a.ear.as_ref().is_some_and(|e| e.follow.is_some_and(|(until, _)| Instant::now() < until));
-                        if !answering && !following && !command::looks_addressed(&text) {
-                            crate::logging::trace("  похоже на разговор, не на просьбу — пропущено без нейросети");
-                            return;
-                        }
-                        return a.ask_to_act(text, !answering);
-                    }
-                    a.voice_id += 1;
-                    let id = a.voice_id;
-                    a.voice = Some(VoiceRun { rec: None, started: Instant::now(), popup: true, by_key: false, command: true, selection: Arc::default(), transcribing: true, id });
-                    a.voice_done(id, Ok(text));
+                    a.ear_text(text);
                 })
             });
         });
+    }
+
+    /// The words of a phrase said without the key, where it counts without the name too.
+    fn ear_text(&mut self, text: String) {
+        if self.voice.is_some() || text.trim().is_empty() {
+            return;
+        }
+        let Some(ear) = &self.ear else { return };
+        // the name said although it was not needed
+        if let Some(h) = name::find(&text, &ear.name, false).filter(|h| h.strong() || command::asks(&h.rest) || command::parse_all(&h.rest).is_some()) {
+            return self.ear_named(h.rest);
+        }
+        let text = self.own_words(text);
+        self.voice_by_key = false;
+        if self.chain_words(&text) {
+            return;
+        }
+        // not one of the ready commands: the AI tells a request from talk in the room
+        let ready = command::parse(&text).is_some() || command::parse_all(&text).is_some() || command::here(&text, &wintext::title(screen::foreground())).is_some();
+        if !ready && !command::is_screen_task(&text) && !self.asking() && self.label_number(&text).is_none() {
+            crate::logging::trace("");
+            crate::logging::trace(&format!("ФРАЗА без Shift «{text}» → к нейросети"));
+            // an answer to the assistant's own question is meant for it
+            let answering = self.asked.is_some_and(|t| t.elapsed() < Duration::from_secs(90));
+            // right after an action a phrase is likely a correction: the AI decides
+            let following = self.ear.as_ref().is_some_and(|e| e.follow.is_some_and(|(until, _)| Instant::now() < until));
+            if !answering && !following && !command::looks_addressed(&text) {
+                crate::logging::trace("  похоже на разговор, не на просьбу — пропущено без нейросети");
+                return;
+            }
+            self.live_heard = Some((text.clone(), Instant::now()));
+            self.phrase += 1;
+            return self.ask_to_act(text, !answering);
+        }
+        self.ear_command(text);
     }
 
     /// The card again, as it was, in its new colour or place (or with a word, when there was none).
@@ -6695,13 +7535,14 @@ impl App {
             self.ink.retain(|x| !x.mark);
         }
         self.ink.push(d);
+        self.ink_by = self.phrase;
         self.ink_fresh = true;
         self.ink_show();
         // nobody keeps a drawing over the screen for long: it goes after five minutes
         self.ink_seq += 1;
         let seq = self.ink_seq;
         Timer::single_shot(Duration::from_secs(300), move || {
-            with_app(|a| {
+            with_app(move |a| {
                 if a.ink_seq == seq && !a.ink.is_empty() {
                     a.ink.clear();
                     a.mark_at = None;
@@ -6709,6 +7550,25 @@ impl App {
                 }
             })
         });
+    }
+
+    /// All the drawings away.
+    fn ink_wipe(&mut self) {
+        self.mark_at = None;
+        if !self.ink.is_empty() {
+            self.ink.clear();
+            self.ink_show();
+        }
+    }
+
+    /// A new request: the drawings and the numbers of the earlier ones go by themselves.
+    fn wipe_old(&mut self) {
+        if self.ink_by != self.phrase {
+            self.ink_wipe();
+        }
+        if self.labels.is_some() && self.labels_by != self.phrase {
+            self.hide_labels();
+        }
     }
 
     fn ink_drop_marks(&mut self) {
@@ -6723,8 +7583,8 @@ impl App {
     fn ink_show(&mut self) {
         // only something new is drawn stroke by stroke, not what was there already
         let fresh = std::mem::take(&mut self.ink_fresh);
-        self.ink_crosses();
         if self.ink.is_empty() {
+            self.ink_crosses();
             if let Some(w) = &self.ink_win {
                 let _ = w.hide();
             }
@@ -6783,37 +7643,50 @@ impl App {
         w.window().set_size(slint::PhysicalSize::new(ww, wh));
         let _ = w.show();
         self.ink_place(0);
+        // shown after the drawing's window: over it
+        self.ink_crosses();
+        self.raise_soon();
         self.guide_sync();
         self.esc_sync();
     }
 
     /// A cross at the top right corner of each drawing; the one clicked takes its drawing away.
     fn ink_crosses(&mut self) {
-        let Some(area) = self.ink_area else { return };
-        let boxes: Vec<Option<(i32, i32, i32, i32)>> = self.ink.iter().map(|d| ink::drawing_box(d, &area)).collect();
-        while self.ink_closes.len() > boxes.len() {
+        while self.ink_closes.len() > self.ink.len() {
             if let Some(w) = self.ink_closes.pop() {
                 let _ = w.hide();
             }
         }
-        while self.ink_closes.len() < boxes.len() {
+        while self.ink_closes.len() < self.ink.len() {
             let i = self.ink_closes.len();
             let Ok(w) = InkClose::new() else { return log_err("ink cross") };
             w.on_erase(move || {
-                let _ = slint::invoke_from_event_loop(move || with_app(|a| a.ink_erase(i)));
+                let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.ink_erase(i)));
             });
             self.ink_closes.push(w);
         }
-        for (i, b) in boxes.into_iter().enumerate() {
-            let w = &self.ink_closes[i];
-            match b {
-                Some(_) => {
-                    let _ = w.show();
-                }
-                None => {
-                    let _ = w.hide();
+        for w in &self.ink_closes {
+            let _ = w.show();
+        }
+        // two and more: one button for all of them
+        if self.ink.len() >= 2 {
+            if self.ink_clear.is_none() {
+                match InkClear::new() {
+                    Ok(w) => {
+                        w.on_erase(|| {
+                            let _ = slint::invoke_from_event_loop(|| with_app(move |a| a.ink_wipe()));
+                        });
+                        self.ink_clear = Some(w);
+                    }
+                    Err(e) => log_err(&format!("ink clear: {e}")),
                 }
             }
+            if let Some(w) = &self.ink_clear {
+                w.set_label(i18n::say("Убрать всё").into());
+                let _ = w.show();
+            }
+        } else if let Some(w) = &self.ink_clear {
+            let _ = w.hide();
         }
         self.ink_cross_place(0);
     }
@@ -6821,21 +7694,36 @@ impl App {
     fn ink_cross_place(&mut self, attempt: u32) {
         let Some(area) = self.ink_area else { return };
         let mut missing = false;
+        let mut taken: Vec<(i32, i32)> = Vec::new();
         for (i, w) in self.ink_closes.iter().enumerate() {
-            let Some(b) = self.ink.get(i).and_then(|d| ink::drawing_box(d, &area)) else { continue };
+            let Some(d) = self.ink.get(i) else { continue };
             let Some(h) = hwnd_of(w.window()) else {
                 missing = true;
                 continue;
             };
-            let side = (26.0 * w.window().scale_factor()) as i32;
-            // just outside the top right corner, kept on the screen
-            let x = (b.2 + 4).clamp(area.x, area.x + area.w as i32 - side);
-            let y = (b.1 - side - 4).clamp(area.y, area.y + area.h as i32 - side);
-            native::set_no_activate(h, true);
+            let side = (30.0 * w.window().scale_factor()) as i32;
+            let (mut x, y) = ink::cross_at(d, &area, side);
+            // two crosses at one place: side by side
+            while taken.iter().any(|&(tx, ty): &(i32, i32)| (tx - x).abs() < side && (ty - y).abs() < side) && x > area.x + side {
+                x -= side + 4;
+            }
+            taken.push((x, y));
+            native::overlay_style(h, false);
             native::set_window_rect(h, x, y, side as u32, side as u32);
         }
+        if let Some(w) = self.ink_clear.as_ref().filter(|w| w.window().is_visible()) {
+            match hwnd_of(w.window()) {
+                Some(h) => {
+                    let scale = w.window().scale_factor();
+                    let (ww, wh) = ((160.0 * scale) as i32, (38.0 * scale) as i32);
+                    native::overlay_style(h, false);
+                    native::set_window_rect(h, area.x + (area.w as i32 - ww) / 2, area.y + (14.0 * scale) as i32, ww as u32, wh as u32);
+                }
+                None => missing = true,
+            }
+        }
         if missing && attempt < 40 {
-            Timer::single_shot(Duration::from_millis(25), move || with_app(|a| a.ink_cross_place(attempt + 1)));
+            Timer::single_shot(Duration::from_millis(25), move || with_app(move |a| a.ink_cross_place(attempt + 1)));
         }
     }
 
@@ -6858,7 +7746,7 @@ impl App {
         }
         let Some(h) = hwnd_of(w.window()) else {
             if attempt < 40 {
-                Timer::single_shot(Duration::from_millis(25), move || with_app(|a| a.ink_place(attempt + 1)));
+                Timer::single_shot(Duration::from_millis(25), move || with_app(move |a| a.ink_place(attempt + 1)));
             } else {
                 log_err("ink: the window never got a handle");
             }
@@ -6870,7 +7758,7 @@ impl App {
         });
         native::set_window_rect(h, area.x, area.y, ww, wh);
         // the clicks go through to the windows under it
-        native::set_click_through(h);
+        native::overlay_style(h, true);
         #[cfg(debug_assertions)]
         {
             let (s0, u0) = native::debug_hit(h);
@@ -6886,7 +7774,7 @@ impl App {
         std::thread::spawn(move || {
             let elems = screen::elements(fg);
             let (found, hint) = locate(&cfg, &what, &said, elems, None);
-            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.point_found(id, found, hint, &said)));
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.point_found(id, found, hint, &said)));
         });
     }
 
@@ -6907,7 +7795,7 @@ impl App {
         let seq = self.ink_seq;
         // the ring is for now: the window will change
         Timer::single_shot(Duration::from_secs(45), move || {
-            with_app(|a| {
+            with_app(move |a| {
                 if a.ink_seq == seq {
                     a.ink_drop_marks();
                 }
@@ -6926,7 +7814,7 @@ impl App {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
         self.mark_down = unsafe { GetAsyncKeyState(0x01) } < 0;
         self.mark_timer.start(TimerMode::Repeated, Duration::from_millis(50), || {
-            with_app(|a| {
+            with_app(move |a| {
                 let Some((mx, my, _)) = a.mark_at.clone() else { return a.mark_timer.stop() };
                 let down = unsafe { GetAsyncKeyState(0x01) } < 0;
                 let pressed = down && !a.mark_down;
@@ -6967,7 +7855,7 @@ impl App {
                 Ok::<_, String>((area, d, say))
             })();
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|a| {
+                with_app(move |a| {
                     if a.voice.is_some() || a.voice_id != id {
                         return;
                     }
@@ -6991,7 +7879,7 @@ impl App {
         self.task_lines.clear();
         self.task_quiet = None;
         self.task_show(0, "запускается", &format!("Задача: {what}"));
-        self.task_timer.start(TimerMode::Repeated, Duration::from_millis(900), || with_app(|a| a.task_tick()));
+        self.task_timer.start(TimerMode::Repeated, Duration::from_millis(900), || with_app(move |a| a.task_tick()));
     }
 
     fn task_tick(&mut self) {
@@ -7005,10 +7893,11 @@ impl App {
                     self.task_lines.push(format!("→ {s}"));
                     self.task_state = (0, "работает".into());
                     // a background task: what Claude does now, on the card at the bottom
-                    if self.task_bg.is_some() && self.voice.is_none() {
+                    if self.task_bg.is_some() && !self.busy_for_user() && (self.card_task || !self.card_visible()) {
                         let heard = self.task_bg.clone().unwrap_or_default();
                         self.live_heard = Some((heard, Instant::now()));
                         self.live(0, &format!("Claude: {s}"));
+                        self.card_task = true;
                     }
                 }
                 claudewatch::Event::Says(t) => {
@@ -7060,7 +7949,7 @@ impl App {
                 Ok(w) => {
                     w.on_dismiss(|| {
                         let _ = slint::invoke_from_event_loop(|| {
-                            with_app(|a| {
+                            with_app(move |a| {
                                 if let Some(w) = &a.task_win {
                                     let _ = w.hide();
                                 }
@@ -7083,7 +7972,7 @@ impl App {
         w.set_body_text(i18n::say(body).into());
         let _ = w.show();
         if let Some(h) = hwnd_of(w.window()) {
-            native::set_no_activate(h, true);
+            native::overlay_style(h, false);
             let (cx, cy) = native::cursor_pos();
             let wa = native::work_area_at(cx, cy);
             let scale = w.window().scale_factor();
@@ -7101,16 +7990,65 @@ impl App {
             self.last_cmds = cmds.clone();
             self.last_cmds_at = Some(Instant::now());
         }
-        if cmds.len() == 1 && !expects_change(&cmds[0]) {
+        if cmds.len() == 1 && !proof::checked(&cmds[0]) {
             let c = cmds.into_iter().next().unwrap();
+            self.new_chain();
             return self.do_cmd(c, said, from_list, false);
         }
-        // a new chain: the mouse is the user's where it is now
+        let single = from_list && cmds.len() == 1;
+        self.run_chain(cmds, said, 0, None);
+        self.chain_list = single;
+    }
+
+    /// For "повтори".
+    fn remember_cmds(&mut self, cmds: &[command::Cmd]) {
+        use command::Cmd;
+        if !cmds.iter().any(|c| matches!(c, Cmd::Repeat | Cmd::Ignore | Cmd::Say(_) | Cmd::Switch(..) | Cmd::TimerLeft | Cmd::Task(_) | Cmd::Done(..))) {
+            self.last_cmds = cmds.to_vec();
+            self.last_cmds_at = Some(Instant::now());
+        }
+    }
+
+    /// Everything under way is over: the steps, what waits for a "да", the long request.
+    fn new_chain(&mut self) {
         self.chain_id += 1;
+        proof::CHAIN_ID.store(self.chain_id, std::sync::atomic::Ordering::SeqCst);
+        self.goal = None;
+        self.confirm = None;
+        self.after_yes.clear();
+        self.sure = 0;
+        self.chain_list = false;
         self.chain_paused = None;
-        self.chain_list = from_list && cmds.len() == 1;
+        self.note = None;
+    }
+
+    /// The steps one after another, each seen to have worked. `sure`: for so many first steps the
+    /// user has already said "да".
+    fn run_chain(&mut self, cmds: Vec<command::Cmd>, said: &str, sure: usize, goal: Option<Goal>) {
+        self.new_chain();
+        // several steps: what is done is remembered, so that the AI can take over where one fails
+        let several = cmds.len() > 1 && sure == 0;
+        self.goal = goal.or_else(|| several.then(|| Goal { said: said.to_string(), done: Vec::new(), rounds: 0, since: Instant::now(), more: false, tried: Vec::new(), wrote: None }));
+        self.sure = sure;
+        // the mouse is the user's where it is now
         screen::mark_mouse();
         self.do_cmds(cmds, said);
+    }
+
+    /// "Да": the step it was asked about, then the ones after it.
+    fn confirmed(&mut self, cmd: command::Cmd, said: &str) {
+        let (rest, goal) = (std::mem::take(&mut self.after_yes), self.goal.take());
+        self.confirm = None;
+        let mut all = match cmd {
+            command::Cmd::Confirm(_, inner) => inner,
+            c => vec![c],
+        };
+        let sure = all.len();
+        all.extend(rest);
+        if goal.is_none() && all.len() == 1 && !proof::checked(&all[0]) {
+            return self.do_cmd(all.remove(0), said, false, true);
+        }
+        self.run_chain(all, said, sure, goal);
     }
 
     /// "Лайк": the like button of the page in front (YouTube, SoundCloud), pressed and checked.
@@ -7118,17 +8056,13 @@ impl App {
         let fg = screen::foreground();
         let said = said.to_string();
         self.live(0, "Ищу кнопку лайка…");
+        let busy = proof::Busy::new();
         std::thread::spawn(move || {
+            let _busy = busy;
             let elems = screen::elements(fg);
-            let found = elems
-                .into_iter()
-                .filter(|e| e.role == "button" || e.role == "check")
-                .find(|e| {
-                    let n = e.name.to_lowercase();
-                    (n.contains("нравится") || n.starts_with("like") || n.contains("like this")) && !n.contains("не нравится") && !n.contains("dislike")
-                });
+            let found = like_button(elems);
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|a| match found {
+                with_app(move |a| match found {
                     Some(e) if e.on == Some(true) => a.live(1, "Лайк уже стоит"),
                     Some(e) => a.run_voice(vec![command::Cmd::ClickAt { x: e.x, y: e.y, name: e.name, how: 0, risky: false }], &said, false),
                     None => a.live(2, "Не нашёл кнопку лайка — открой страницу видео или трека (и войди в аккаунт)"),
@@ -7137,62 +8071,90 @@ impl App {
         });
     }
 
-    /// The rectangles of the assistant's own little windows: left out when the screen is compared.
-    fn our_rects(&self) -> Vec<(i32, i32, u32, u32)> {
-        let mut v = Vec::new();
-        let rect = |w: &slint::Window| hwnd_of(w).filter(|_| w.is_visible()).and_then(native::window_rect);
-        if let Some(r) = self.pill.as_ref().and_then(|p| rect(p.window())) {
-            v.push(r);
-        }
-        if let Some(r) = self.ear_dot.as_ref().and_then(|p| rect(p.window())) {
-            v.push(r);
-        }
-        if let Some(r) = self.task_win.as_ref().and_then(|p| rect(p.window())) {
-            v.push(r);
-        }
-        v
-    }
-
-    /// After a step: the user took the mouse → a pause; nothing changed → once more, then a stop
-    /// with a question; otherwise the next step.
-    fn step_after(&mut self, id: u64, step: command::Cmd, rest: Vec<command::Cmd>, said: String, before: screen::Seen, again: bool) {
-        if id != self.chain_id || self.confirm.is_some() {
+    /// After a step: it worked → the next one; it did not → another way, then an honest "не вышло".
+    fn step_after(&mut self, id: u64, step: command::Cmd, rest: Vec<command::Cmd>, said: String, out: proof::Outcome, again: bool) {
+        use proof::Outcome;
+        if id != self.chain_id || out == Outcome::Gone {
             return;
         }
-        let after = screen::seen(&self.our_rects());
-        let changed = before.changed(&after, screen::cursor());
-        if screen::user_moved() {
-            // the step not seen to work is done again after the pause
-            let mut left = if changed { Vec::new() } else { vec![step] };
-            left.extend(rest);
-            if left.is_empty() {
-                screen::CHAIN.store(false, std::sync::atomic::Ordering::SeqCst);
+        // it asked "да или нет?": the rest waits for the answer
+        if self.confirm.is_some() {
+            self.after_yes = rest;
+            screen::CHAIN.store(false, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        crate::logging::trace(&format!("  шаг «{}»: {out:?}", step_words(&step)));
+        let why = match out {
+            Outcome::Came | Outcome::Unsure => {
+                if let Some(g) = &mut self.goal {
+                    if !matches!(step, command::Cmd::Done(..) | command::Cmd::Say(_)) {
+                        g.done.push(step_words(&step));
+                    }
+                }
+                // the user took the mouse: the next step would pull it out of their hand
+                if screen::user_moved() && rest.iter().any(proof::by_hand) {
+                    return self.chain_pause(rest, said);
+                }
+                return self.do_cmds(rest, &said);
+            }
+            Outcome::Mouse => {
+                let mut left = vec![step];
+                left.extend(rest);
+                return self.chain_pause(left, said);
+            }
+            Outcome::Failed(why) => why,
+            // a neighbour of the video was opened: back, and the right one without the mouse
+            Outcome::Other if !again => {
+                std::thread::spawn(move || {
+                    command::press(&[phrases::VK_ALT, 0x25], 1);
+                    std::thread::sleep(Duration::from_millis(1800));
+                    let _ = slint::invoke_from_event_loop(move || with_app(move |a| if a.chain_id == id { a.press_again(id, step, rest, said) }));
+                });
                 return;
             }
-            return self.chain_pause(left, said);
-        }
-        if !changed && expects_change(&step) {
-            crate::logging::trace(&format!("  шаг {step:?}: на экране ничего не поменялось{}", if again { " (и после повтора)" } else { "" }));
-            if !again && retryable(&step) {
-                let wait = step_wait(&step);
-                self.do_cmd(step.clone(), &said, false, true);
-                return Timer::single_shot(Duration::from_millis(wait), move || with_app(|a| a.step_after(id, step, rest, said, before, true)));
+            Outcome::Other => "открылось другое видео".into(),
+            _ => {
+                // a click that did nothing: the button pressed another way, without the mouse
+                if !again && matches!(step, command::Cmd::ClickAt { how: 0, risky: false, .. }) {
+                    return self.press_again(id, step, rest, said);
+                }
+                proof::nothing_came(&step)
             }
-            screen::CHAIN.store(false, std::sync::atomic::Ordering::SeqCst);
-            let what = step_words(&step);
-            self.acted(&said, &format!("не получилось: {what} — на экране ничего не изменилось, остальные шаги не делал"));
-            self.asked = Some(Instant::now());
-            if let Some(ear) = &mut self.ear {
-                ear.follow = Some((Instant::now() + Duration::from_secs(40), 4));
-            }
-            return self.live(2, &format!("Не вышло {what} — на экране ничего не поменялось. Скажи, как сделать иначе"));
+        };
+        let what = step_words(&step);
+        if let Some(mut g) = self.goal.take() {
+            g.more = true;
+            return self.goal_next(g, Some(format!("{what} — {why}")));
         }
-        self.do_cmds(rest, &said);
+        screen::CHAIN.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.acted(&said, &format!("не получилось: {what} — {why}, остальные шаги не делал"));
+        self.asked = Some(Instant::now());
+        if let Some(ear) = &mut self.ear {
+            ear.follow = Some((Instant::now() + Duration::from_secs(40), 4));
+        }
+        self.live(2, &format!("Не вышло {what}: {why}. Скажи, как сделать иначе"));
+    }
+
+    /// The same button through Windows itself: the mouse may have missed it or been covered.
+    fn press_again(&mut self, id: u64, step: command::Cmd, rest: Vec<command::Cmd>, said: String) {
+        let command::Cmd::ClickAt { x, y, name, .. } = step.clone() else { return };
+        let settle = !rest.is_empty() || self.goal.as_ref().is_some_and(|g| g.more);
+        std::thread::spawn(move || {
+            let before = proof::mark(&step);
+            let fg = screen::foreground();
+            let pressed = !name.is_empty() && screen::uia_do(fg, &name, "", (x, y), screen::Uia::Press);
+            crate::logging::trace(&format!("  «{name}» ещё раз, без мыши: {}", if pressed { "нажато" } else { "не нашлась" }));
+            if !pressed {
+                screen::click(x, y, 0);
+            }
+            let out = proof::watch(&step, &before, id, settle);
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.step_after(id, step, rest, said, out, true)));
+        });
     }
 
     fn chain_pause(&mut self, left: Vec<command::Cmd>, said: String) {
         let n = left.len();
-        let next = step_words(&left[0]);
+        let next = left.first().map(step_words).unwrap_or_default();
         self.chain_paused = Some((left, said));
         screen::CHAIN.store(true, std::sync::atomic::Ordering::SeqCst);
         let steps = if n == 1 { "Остался 1 шаг".to_string() } else { format!("Осталось шагов: {n}") };
@@ -7201,16 +8163,15 @@ impl App {
 
     fn chain_resume(&mut self) {
         let Some((left, said)) = self.chain_paused.take() else { return };
-        self.chain_id += 1;
-        screen::mark_mouse();
+        let (goal, sure) = (self.goal.take(), self.sure);
         self.live_heard = Some((said.clone(), Instant::now()));
         self.live(0, "Продолжаю…");
-        self.do_cmds(left, &said);
+        self.run_chain(left, &said, sure, goal);
     }
 
     fn chain_stop(&mut self) {
-        let was = self.chain_paused.take().is_some() || screen::CHAIN.load(std::sync::atomic::Ordering::SeqCst);
-        self.chain_id += 1;
+        let was = self.chain_paused.take().is_some() || self.goal.is_some() || screen::CHAIN.load(std::sync::atomic::Ordering::SeqCst);
+        self.new_chain();
         screen::CHAIN.store(false, std::sync::atomic::Ordering::SeqCst);
         if was {
             self.live(1, "Остановил");
@@ -7241,7 +8202,7 @@ impl App {
     /// true: handled.
     fn chain_words(&mut self, text: &str) -> bool {
         // after "Здесь?": a nod is the end of it, "влево" moves the card on
-        let answering = self.confirm.is_some() || self.chain_paused.is_some() || study::paused() || self.asked.is_some_and(|t| t.elapsed() < Duration::from_secs(90));
+        let answering = self.asking() || self.chain_paused.is_some() || study::paused() || self.asked.is_some_and(|t| t.elapsed() < Duration::from_secs(90));
         let moved = self.undo.as_ref().is_some_and(|(c, at)| matches!(c, Change::Place(_)) && at.elapsed() < Duration::from_secs(60));
         if !answering && moved {
             if let Some(c) = command::bare_place(text) {
@@ -7262,6 +8223,18 @@ impl App {
             self.chain_resume();
             return true;
         }
+        // "не надо, отбой": whatever is under way or was just asked is let go
+        if command::is_drop(text) && (self.chain_active() || self.asked.is_some() || self.before().is_some() || self.voice_by_key) {
+            let was = self.chain_active();
+            self.chain_stop();
+            self.asked = None;
+            self.correcting = None;
+            if !was {
+                self.live_heard = Some((text.to_string(), Instant::now()));
+                self.live(1, "Хорошо, ничего не делаю");
+            }
+            return true;
+        }
         if command::is_wrong(text) {
             if let Some((asked, _)) = self.before() {
                 self.chain_stop();
@@ -7279,76 +8252,171 @@ impl App {
     }
 
     fn chain_active(&self) -> bool {
-        self.chain_paused.is_some() || screen::CHAIN.load(std::sync::atomic::Ordering::SeqCst)
+        self.chain_paused.is_some() || self.goal.is_some() || screen::CHAIN.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// One after another, with a pause for windows and pages to open.
+    /// The first of the steps, the others after it is seen to have worked.
     fn do_cmds(&mut self, mut cmds: Vec<command::Cmd>, said: &str) {
         use command::Cmd;
+        command::one_new_tab(&mut cmds);
+        use std::sync::atomic::Ordering::SeqCst;
         if cmds.is_empty() {
-            screen::CHAIN.store(false, std::sync::atomic::Ordering::SeqCst);
+            screen::CHAIN.store(false, SeqCst);
+            // a long request: what does the screen show now, and what is left to do
+            let note = self.note.take();
+            if let Some(g) = self.goal.take().filter(|g| g.more) {
+                return self.goal_next(g, None);
+            }
+            if let Some(n) = note {
+                self.flash_pill(&n);
+            }
             return;
         }
         let first = cmds.remove(0);
-        // a button found before the previous step may have moved (the page changed after the
-        // click): its place is looked up again by its name just before pressing it
-        if let Cmd::ClickAt { x, y, name, how, risky } = &first {
-            if !name.is_empty() && !self.refreshing {
-                let (x, y, name, how, risky) = (*x, *y, name.clone(), *how, *risky);
-                let fg = screen::foreground();
-                let said = said.to_string();
-                self.refreshing = true;
-                std::thread::spawn(move || {
+        let (id, said) = (self.chain_id, said.to_string());
+        screen::CHAIN.store(true, SeqCst);
+        match &first {
+            Cmd::Click { .. } | Cmd::Pick(_) => self.live(0, "Ищу на экране…"),
+            Cmd::TypeInto { field, .. } if !field.is_empty() => self.live(0, "Ищу поле…"),
+            _ => {}
+        }
+        let cfg = self.cfg.clone();
+        let after_page = self.goal.as_ref().is_some_and(|g| !g.done.is_empty());
+        // off the window's thread: the screen before the step. A button found before the previous
+        // step may have moved: its place is looked up again by its name, and the mouse goes there
+        // first, so that a button lit up under it is not taken for the result of the click
+        std::thread::spawn(move || {
+            let mut first = first;
+            // a button or a field by its name: where it is
+            let found = match &first {
+                Cmd::Click { target, how } => find_button(&cfg, target, &said).map(|(x, y, name)| Some(Cmd::ClickAt { x, y, risky: screen::is_risky(&name), name, how: *how })),
+                Cmd::TypeInto { field, text } if !field.is_empty() => {
+                    let fg = screen::foreground();
+                    let look = command::normalize(field).starts_with("поиск");
+                    // a terminal (Claude Code in it) is all one field, and Windows sees none
+                    if !look && native::is_terminal(&native::window_class(fg), &native::process_name(fg)) {
+                        Ok(Some(Cmd::TypeInto { field: String::new(), text: text.clone() }))
+                    } else {
                     let elems = screen::elements(fg);
-                    let near = elems.iter().filter(|e| e.name == name).min_by_key(|e| (e.x - x).abs() + (e.y - y).abs()).map(|e| (e.x, e.y));
-                    let (nx, ny) = near.unwrap_or((x, y));
-                    if (nx, ny) != (x, y) {
-                        crate::logging::trace(&format!("  «{name}» сдвинулась: ({x},{y}) → ({nx},{ny})"));
+                    screen::field_for(&elems, field, text)
+                        .map(|(e, text)| Some(Cmd::TypeAt { x: e.x, y: e.y, text, enter: look && screen::is_search(&e.name) }))
+                        .ok_or_else(|| "такого поля на экране нет".to_string())
                     }
-                    let _ = slint::invoke_from_event_loop(move || {
-                        with_app(|a| {
-                            let mut all = vec![Cmd::ClickAt { x: nx, y: ny, name, how, risky }];
-                            all.extend(cmds);
-                            a.do_cmds(all, &said);
-                            a.refreshing = false;
-                        })
-                    });
-                });
-                return;
-            }
-        }
-        let wait = step_wait(&first);
-        let id = self.chain_id;
-        // the user took the mouse between two steps: wait for them
-        if screen::user_moved() {
-            let mut left = vec![first];
-            left.extend(cmds);
-            return self.chain_pause(left, said.to_string());
-        }
-        let check = expects_change(&first);
-        let before = if check { screen::seen(&self.our_rects()) } else { screen::Seen::default() };
-        screen::CHAIN.store(true, std::sync::atomic::Ordering::SeqCst);
-        let from_list = std::mem::take(&mut self.chain_list);
-        self.do_cmd(first.clone(), said, from_list, false);
-        // it asked "да или нет?": the rest waits for nobody
-        if self.confirm.is_some() {
-            screen::CHAIN.store(false, std::sync::atomic::Ordering::SeqCst);
-            return;
-        }
-        let said = said.to_string();
-        if check {
-            return Timer::single_shot(Duration::from_millis(wait), move || with_app(|a| a.step_after(id, first, cmds, said, before, false)));
-        }
-        if cmds.is_empty() {
-            screen::CHAIN.store(false, std::sync::atomic::Ordering::SeqCst);
-            return;
-        }
-        Timer::single_shot(Duration::from_millis(wait), move || {
-            with_app(|a| {
-                if a.chain_id == id {
-                    a.do_cmds(cmds, &said)
                 }
-            })
+                Cmd::Pick(how) => match pick_video(how, id, after_page) {
+                    // another tab still plays: two videos at once are a mess
+                    Some((x, y, name)) => {
+                        if media::now().is_some_and(|n| n.playing && !wintext::title(screen::foreground()).contains(n.title.trim())) {
+                            media::hush();
+                        }
+                        Ok(Some(Cmd::ClickAt { x, y, name, how: 0, risky: false }))
+                    }
+                    // the page does not tell which one: the AI looks at it
+                    None => {
+                        let why = format!("включить {} — такого ролика на экране не видно", how.words());
+                        let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.over_to_ai(id, said, why)));
+                        return;
+                    }
+                },
+                Cmd::Full(on) => Ok(Some(full_screen(*on))),
+                // pressed as a step of this very chain; already there or not found: `like` says so
+                Cmd::Like => Ok(like_button(screen::elements(screen::foreground())).filter(|e| e.on != Some(true)).map(|e| Cmd::ClickAt { x: e.x, y: e.y, name: e.name, how: 0, risky: false })),
+                Cmd::Skip => {
+                    let elems = screen::elements(screen::foreground());
+                    let own = elems.iter().find(|e| ["button", "link"].contains(&e.role) && ["пропустить", "skip"].iter().any(|w| e.name.to_lowercase().starts_with(w)) && !e.name.to_lowercase().contains("навигац") && !e.name.to_lowercase().contains("navigation"));
+                    Ok(Some(own.map_or(Cmd::Media(media::Act::SeekBy(85)), |e| Cmd::ClickAt { x: e.x, y: e.y, name: e.name.clone(), how: 0, risky: false })))
+                }
+                _ => Ok(None),
+            };
+            match found {
+                Ok(Some(c)) => first = c,
+                Ok(None) => {}
+                Err(why) => {
+                    let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.step_after(id, first, cmds, said, proof::Outcome::Failed(why), true)));
+                    return;
+                }
+            }
+            if let Cmd::ClickAt { x, y, name, .. } = &mut first {
+                if !name.is_empty() {
+                    let elems = screen::elements(screen::foreground());
+                    if let Some(e) = elems.iter().filter(|e| e.name == *name).min_by_key(|e| (e.x - *x).abs() + (e.y - *y).abs()) {
+                        if (e.x, e.y) != (*x, *y) {
+                            crate::logging::trace(&format!("  «{name}» сдвинулась: ({x},{y}) → ({},{})", e.x, e.y));
+                            (*x, *y) = (e.x, e.y);
+                        }
+                    }
+                }
+            }
+            if let (Cmd::ClickAt { x, y, .. } | Cmd::TypeAt { x, y, .. }, false) = (&first, screen::user_moved()) {
+                if proof::CHAIN_ID.load(SeqCst) == id && screen::glide(*x, *y) {
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            }
+            let mut before = proof::mark(&first);
+            // a page that still loads: something else may stand there by now
+            for _ in 0..4 {
+                let Cmd::ClickAt { x, y, name, how: 0, .. } = &mut first else { break };
+                if name.is_empty() || screen::user_moved() || proof::CHAIN_ID.load(SeqCst) != id || screen::under(*x, *y, name) != Some(false) {
+                    break;
+                }
+                let at = |list: &[screen::Elem]| list.iter().filter(|e| e.name == *name).min_by_key(|e| (e.x - *x).abs() + (e.y - *y).abs()).map(|e| (e.x, e.y));
+                let now = at(&screen::elements(screen::foreground()));
+                // where it was and nothing of ours to be seen: covered, or named another way
+                let Some(now) = now.filter(|p| *p != (*x, *y)) else { break };
+                crate::logging::trace(&format!("  «{}» уехала из-под мыши: ({x},{y}) → {now:?}", screen::short(name, 40)));
+                (*x, *y) = now;
+                if !screen::glide(now.0, now.1) {
+                    break;
+                }
+                before = proof::mark(&first);
+            }
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.do_step(id, first, cmds, said, before)));
+        });
+    }
+
+    /// A step the list knows but the screen does not show: the AI goes on from here.
+    fn over_to_ai(&mut self, id: u64, said: String, why: String) {
+        if id != self.chain_id {
+            return;
+        }
+        match self.goal.take() {
+            // it was the AI that chose this: told that it is not there, and the rounds are counted, or
+            // it would choose the same for ever
+            Some(mut g) => {
+                g.more = true;
+                self.goal_next(g, Some(why));
+            }
+            None => self.ask_to_act(said, false),
+        }
+    }
+
+    fn do_step(&mut self, id: u64, first: command::Cmd, rest: Vec<command::Cmd>, said: String, before: proof::Mark) {
+        if id != self.chain_id {
+            return;
+        }
+        // the user took the mouse between two steps: wait for them
+        if proof::by_hand(&first) && screen::user_moved() {
+            let mut left = vec![first];
+            left.extend(rest);
+            return self.chain_pause(left, said);
+        }
+        let from_list = std::mem::take(&mut self.chain_list);
+        let sure = self.sure > 0;
+        self.sure = self.sure.saturating_sub(1);
+        self.do_cmd(first.clone(), &said, from_list, sure);
+        if id != self.chain_id {
+            return;
+        }
+        // it asked "да или нет?": the rest waits for the answer
+        if self.confirm.is_some() {
+            self.after_yes = rest;
+            screen::CHAIN.store(false, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        let settle = !rest.is_empty() || self.goal.as_ref().is_some_and(|g| g.more);
+        std::thread::spawn(move || {
+            let out = proof::watch(&first, &before, id, settle);
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.step_after(id, first, rest, said, out, false)));
         });
     }
 
@@ -7356,122 +8424,100 @@ impl App {
         self.timer_seq += 1;
         let id = self.timer_seq;
         self.timers.push((id, Instant::now() + Duration::from_secs(secs), label.clone()));
-        Timer::single_shot(Duration::from_secs(secs), move || with_app(|a| a.timer_done(id)));
+        Timer::single_shot(Duration::from_secs(secs), move || with_app(move |a| a.timer_done(id)));
         let what = if label.is_empty() { "Таймер".to_string() } else { format!("Напомню «{label}»") };
-        self.flash_pill(&format!("{what} через {}", phrases::say_duration(secs)));
+        // far ahead: also when by the clock
+        let at = if secs < 3600 { String::new() } else { (chrono::Local::now() + chrono::Duration::seconds(secs as i64)).format(", в %H:%M").to_string() };
+        self.flash_pill(&format!("{what} через {}{at}", phrases::say_duration(if secs < 3600 { secs } else { secs / 60 * 60 })));
+    }
+
+    /// After a restart: the reminders go on; what was missed while the program was off is told.
+    fn restore_reminders(&mut self) {
+        let now = chrono::Local::now().timestamp();
+        let all = std::mem::take(&mut self.cfg.reminders);
+        if all.is_empty() {
+            return;
+        }
+        let (late, ahead): (Vec<_>, Vec<_>) = all.into_iter().partition(|(at, _)| *at <= now);
+        self.cfg.reminders = ahead.clone();
+        self.save_now();
+        for (at, label) in ahead {
+            self.timer_seq += 1;
+            let id = self.timer_seq;
+            let left = Duration::from_secs((at - now) as u64);
+            self.timers.push((id, Instant::now() + left, label));
+            Timer::single_shot(left, move || with_app(move |a| a.timer_done(id)));
+        }
+        let missed: Vec<String> = late.into_iter().filter(|(at, l)| !l.is_empty() && now - at < 24 * 3600).map(|(_, l)| l).collect();
+        if !missed.is_empty() {
+            self.show_card(&format!("⏰ Пока меня не было: {}", missed.join(", ")));
+        }
     }
 
     fn timer_done(&mut self, id: u64) {
         let Some(i) = self.timers.iter().position(|t| t.0 == id) else { return };
         let (_, _, label) = self.timers.remove(i);
+        let now = chrono::Local::now().timestamp();
+        if let Some(k) = self.cfg.reminders.iter().position(|(at, l)| *l == label && (at - now).abs() < 90) {
+            self.cfg.reminders.remove(k);
+            self.save_now();
+        }
+        if let Some(what) = self.later.remove(&id) {
+            // the computer goes off: half a minute to say "отмени"
+            if what.iter().any(|c| matches!(c, command::Cmd::Power(_))) && !label.is_empty() {
+                self.later.insert(self.timer_seq + 1, what);
+                self.start_timer(30, String::new());
+                self.live_heard = None;
+                self.live(3, &format!("Через 30 с {label}. Скажи «отмени таймер», если не нужно"));
+                return;
+            }
+            crate::logging::trace(&format!("ТАЙМЕР: пора — {what:?}"));
+            let n = what.len();
+            self.live_heard = None;
+            return self.run_chain(what, "по таймеру", n, None);
+        }
         use std::os::windows::process::CommandExt;
         let sound = r"(New-Object Media.SoundPlayer 'C:\Windows\Media\Alarm01.wav').PlaySync()";
-        let _ = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", sound]).creation_flags(0x0800_0000).spawn();
-        self.voice_id += 1;
-        self.show_card(&if label.is_empty() { "⏰ Время вышло".to_string() } else { format!("⏰ Напоминание: {label}") });
-    }
-
-    /// A button, a link, a tab by its name in the window in front: by the names Windows gives,
-    /// then by asking the AI which of them was meant, then by a screenshot.
-    fn click_by_name(&mut self, target: String, how: u8, said: &str) {
-        let (start, fg) = (screen::cursor(), screen::foreground());
-        self.show_pill(2, "Ищу на экране…");
-        let (id, cfg, said) = (self.voice_id, self.cfg.clone(), said.to_string());
-        std::thread::spawn(move || {
-            let elems = screen::elements(fg);
-            let t = command::normalize(&target);
-            let general = ["поле", "поле ввода", "строку", "строку поиска", "поиск", "строку ввода", "поисковую строку", "поле поиска", "текстовое поле", "окно ввода"];
-            let field = general.contains(&t.as_str()).then(|| screen::find(&elems, &target, true).or_else(|| elems.iter().find(|e| e.is_field()))).flatten();
-            let mut found: Result<(i32, i32, String), String> = match field.or_else(|| screen::find(&elems, &target, false)) {
-                Some(e) => Ok((e.x, e.y, e.name.clone())),
-                None => Err(format!("Не нашёл «{target}» на экране")),
-            };
-            if found.is_err() && !elems.is_empty() {
-                let n = llm::ask_agent(&cfg, screen::pick_prompt(&elems, &said), Vec::new()).ok().and_then(|r| r.split(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty()).and_then(|s| s.parse::<usize>().ok()));
-                if let Some(e) = n.and_then(|n| n.checked_sub(1)).and_then(|i| elems.get(i)) {
-                    found = Ok((e.x, e.y, e.name.clone()));
-                }
-            }
-            // nothing named: what the screen looks like
-            if found.is_err() {
-                if let Some((x, y, w, h, rgba)) = native::capture_cursor_monitor_rect() {
-                    if let Some(b64) = clip::encode_rgba(w, h, rgba) {
-                        if let Some(p) = llm::ask_agent(&cfg, screen::vision_prompt(&said), vec![b64]).ok().and_then(|r| screen::vision_point(&r, (x, y, w, h))) {
-                            found = Ok((p.0, p.1, target.clone()));
-                        }
-                    }
-                }
-            }
-            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.click_found(id, found, how, start, &said)));
+        // the checks make no sound
+        if !cfg!(feature = "lab") {
+            let _ = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", sound]).creation_flags(0x0800_0000).spawn();
+        }
+        self.when_free(move |a| {
+            a.live_heard = None;
+            a.show_card(&if label.is_empty() { "⏰ Время вышло".to_string() } else { format!("⏰ Напоминание: {label}") });
         });
     }
 
-    fn click_found(&mut self, id: u64, found: Result<(i32, i32, String), String>, how: u8, start: (i32, i32), said: &str) {
-        if self.voice.is_some() || self.voice_id != id {
-            return;
-        }
-        self.hide_pill();
-        let (x, y, name) = match found {
-            Ok(f) => f,
-            Err(e) => return self.flash_pill(&e),
-        };
-        // the user took the mouse meanwhile: their hand wins
-        let now = screen::cursor();
-        if (now.0 - start.0).abs() > 40 || (now.1 - start.1).abs() > 40 {
-            return self.flash_pill("Ты двигал мышь — не нажимаю");
-        }
-        let risky = screen::is_risky(&name);
-        self.do_cmd(command::Cmd::ClickAt { x, y, name, how, risky }, said, false, false);
-    }
-
-    fn type_into(&mut self, field: String, text: String) {
+    /// "Напиши бато": into the field with the cursor, as it is; no such field: into the first one.
+    fn type_into(&mut self, text: String) {
         let fg = screen::foreground();
-        self.show_pill(2, "Ищу поле…");
         let id = self.voice_id;
+        let busy = proof::Busy::new();
         std::thread::spawn(move || {
-            // "напиши бато": the field with the cursor, as it is
-            if field.is_empty() {
-                // a terminal (cmd, PowerShell, Windows Terminal) tells Windows of no field: it takes
-                // what is typed into it as it is
-                let terminal = native::is_terminal(&native::window_class(fg), &native::process_name(fg));
-                if terminal || screen::focused().is_some() {
-                    command::type_text(&text);
-                    let n = text.chars().count();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        with_app(|a| {
-                            a.last_typed = Some((n, Instant::now()));
-                            if a.voice.is_none() && a.voice_id == id {
-                                a.hide_pill();
-                            }
-                        })
-                    });
-                    return;
+            let _busy = busy;
+            // a terminal (cmd, PowerShell, Windows Terminal) tells Windows of no field: it takes
+            // what is typed into it as it is
+            let terminal = native::is_terminal(&native::window_class(fg), &native::process_name(fg));
+            let here = terminal || screen::focused().is_some();
+            let typed = text.chars().count();
+            if !here {
+                let elems = screen::elements(fg);
+                match screen::field_for(&elems, "", &text) {
+                    Some((e, _)) => {
+                        screen::click(e.x, e.y, 0);
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    None => return proof::fail("не вижу, куда писать, сначала нажми на поле"),
                 }
             }
-            let elems = screen::elements(fg);
-            let fields: Vec<&screen::Elem> = elems.iter().filter(|e| e.is_field()).collect();
-            // "в поиске" when the field is called something else: the first field of the window
-            let general = ["поиск", "поиске", "поисковой", "поисковую", "строку", "строке", "поле", "чат", "сообщение", "сообщения"];
-            let hit = screen::find(&elems, &field, true).or_else(|| (field.is_empty() || general.contains(&field.as_str()) || fields.len() == 1).then(|| fields.first().copied()).flatten()).cloned();
-            let typed = text.chars().count();
-            let res = match hit {
-                Some(e) => {
-                    screen::click(e.x, e.y, 0);
-                    std::thread::sleep(Duration::from_millis(200));
-                    command::type_text(&text);
-                    Ok(format!("Написал: {text}"))
-                }
-                None if field.is_empty() => Err("Не вижу, куда писать: нажми на поле или скажи «нажми на поле поиска»".to_string()),
-                None => Err(format!("Не нашёл поле «{field}»")),
-            };
+            command::type_text(&text);
             let _ = slint::invoke_from_event_loop(move || {
-                with_app(|a| {
-                    if res.is_ok() {
-                        a.last_typed = Some((typed, Instant::now()));
-                    }
+                with_app(move |a| {
+                    a.last_typed = Some((typed, Instant::now()));
+                    a.undo = Some((Change::Typed(typed), Instant::now()));
                     if a.voice.is_none() && a.voice_id == id {
-                        let (Ok(t) | Err(t)) = res;
-                        a.flash_pill(&t);
+                        a.live(0, &format!("Пишу: {text}"));
+                        a.note = Some(format!("Написал: {text}"));
                     }
                 })
             });
@@ -7494,11 +8540,13 @@ impl App {
         let fg = screen::foreground();
         self.show_pill(2, "Ищу кнопки…");
         let id = self.voice_id;
+        let busy = proof::Busy::new();
         std::thread::spawn(move || {
+            let _busy = busy;
             let mut elems = screen::elements(fg);
             elems.truncate(120);
             let rect = native::window_rect(fg);
-            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.labels_ready(id, elems, rect)));
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.labels_ready(id, elems, rect)));
         });
     }
 
@@ -7527,11 +8575,13 @@ impl App {
         w.set_picked(0);
         w.set_labels(ModelRc::new(VecModel::from(marks)));
         self.labels = Some((elems, Instant::now()));
+        self.labels_by = self.phrase;
+        self.raise_soon();
         self.labels_seq += 1;
         let seq = self.labels_seq;
         // they would go stale: the page scrolls, windows move
         Timer::single_shot(Duration::from_secs(40), move || {
-            with_app(|a| {
+            with_app(move |a| {
                 if a.labels_seq == seq {
                     a.hide_labels();
                 }
@@ -7549,7 +8599,7 @@ impl App {
         let Some(win) = &self.labels_win else { return };
         let Some(hw) = hwnd_of(win.window()) else {
             if attempt < 40 && win.window().is_visible() {
-                Timer::single_shot(Duration::from_millis(25), move || with_app(|a| a.labels_place(x, y, w, h, attempt + 1)));
+                Timer::single_shot(Duration::from_millis(25), move || with_app(move |a| a.labels_place(x, y, w, h, attempt + 1)));
             }
             return;
         };
@@ -7557,7 +8607,7 @@ impl App {
             let _ = ww.set_cursor_hittest(false);
         });
         native::set_window_rect(hw, x, y, w, h);
-        native::set_click_through(hw);
+        native::overlay_style(hw, true);
     }
 
     fn hide_labels(&mut self) {
@@ -7575,11 +8625,13 @@ impl App {
         self.voice = Some(VoiceRun { rec: None, started: Instant::now(), popup: true, by_key: false, command: true, selection: Arc::default(), transcribing: true, id });
         // no window for it: the "N" runs a ring while the words are worked out
         self.ear_busy = Some(Instant::now());
+        self.rec_note = (true, 0);
+        self.guard_start();
         self.show_pill(1, "");
         let cfg = self.cfg.clone();
         std::thread::spawn(move || {
             let res = voice::transcribe(&cfg, &sound);
-            let _ = slint::invoke_from_event_loop(move || with_app(|a| a.voice_done(id, res)));
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.voice_done(id, res)));
         });
     }
 }
@@ -7629,38 +8681,157 @@ fn locate(cfg: &Config, what: &str, said: &str, elems: Vec<screen::Elem>, shot: 
     (found, hint)
 }
 
-/// A step that must leave a mark on the screen: checked after it is done.
-fn expects_change(c: &command::Cmd) -> bool {
-    use command::Cmd;
-    matches!(
-        c,
-        Cmd::Click { .. } | Cmd::ClickAt { .. } | Cmd::ClickNumber(_) | Cmd::ClickMark | Cmd::TypeAt { .. } | Cmd::TypeInto { .. } | Cmd::Url(_) | Cmd::Open(_) | Cmd::Search { .. } | Cmd::Play(_) | Cmd::CloseTab(_) | Cmd::Focus(_)
-    )
+/// A step in a few words for the card: "нажать «Далее»".
+/// "Нажал: X" while it is not seen yet: "Нажимаю: X".
+fn doing(note: &str) -> String {
+    note.replacen("Нажал:", "Нажимаю:", 1).replacen("Написал:", "Пишу:", 1)
 }
 
-/// Done again when nothing came of it (a missed click); typing twice would leave the text twice.
-fn retryable(c: &command::Cmd) -> bool {
-    use command::Cmd;
-    matches!(c, Cmd::Click { .. } | Cmd::ClickAt { .. } | Cmd::ClickNumber(_) | Cmd::ClickMark)
+/// "Открываю: X" once it is seen there: "Открыл: X".
+fn did(note: &str) -> String {
+    for (now, then) in [("Открываю", "Открыл"), ("Закрываю", "Закрыл"), ("Включаю", "Включил"), ("Переключаюсь", "Переключился"), ("Ищу:", "Нашёл:")] {
+        if let Some(rest) = note.strip_prefix(now) {
+            return format!("{then}{rest}");
+        }
+    }
+    note.to_string()
 }
 
-/// How long a step takes to show: windows and pages open slowly, a click is quick.
-fn step_wait(c: &command::Cmd) -> u64 {
-    use command::Cmd;
-    match c {
-        Cmd::Open(_) | Cmd::Url(_) | Cmd::Play(_) | Cmd::Search { .. } | Cmd::Focus(_) | Cmd::Project { .. } => 2000,
-        Cmd::Click { .. } | Cmd::TypeInto { .. } | Cmd::ShowLabels | Cmd::CloseTab(_) => 2500,
-        Cmd::ClickAt { .. } | Cmd::TypeAt { .. } | Cmd::ClickNumber(_) | Cmd::ClickMark => 900,
-        _ => 350,
+/// Where a button, a link or a tab of the window in front is, by its spoken name: by the names
+/// Windows gives, then the AI picks one of them, then by a picture. Off the window's thread.
+fn find_button(cfg: &Config, target: &str, said: &str) -> Result<(i32, i32, String), String> {
+    let elems = screen::elements(screen::foreground());
+    let t = command::normalize(target);
+    let fg = screen::foreground();
+    let general = ["поле", "поле ввода", "строку", "строку поиска", "поиск", "строку ввода", "поисковую строку", "поле поиска", "текстовое поле", "окно ввода"];
+    if general.contains(&t.as_str()) {
+        let field = if t.contains("поиск") { "поиск" } else { "поле" };
+        // a terminal is all one field: its lower part, where the line being typed is
+        if field == "поле" && native::is_terminal(&native::window_class(fg), &native::process_name(fg)) {
+            let (x, y, w, h) = native::window_rect(fg).ok_or("окно пропало")?;
+            return Ok((x + w as i32 / 2, y + h as i32 - 70, String::new()));
+        }
+        if let Some((e, _)) = screen::field_for(&elems, field, "") {
+            return Ok((e.x, e.y, e.name.clone()));
+        }
+    }
+    if let Some(e) = screen::find(&elems, target, false) {
+        return Ok((e.x, e.y, e.name.clone()));
+    }
+    if !elems.is_empty() {
+        let n = llm::ask_agent(cfg, screen::pick_prompt(&elems, said), Vec::new()).ok().and_then(|r| r.split(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty()).and_then(|s| s.parse::<usize>().ok()));
+        if let Some(e) = n.and_then(|n| n.checked_sub(1)).and_then(|i| elems.get(i)) {
+            return Ok((e.x, e.y, e.name.clone()));
+        }
+    }
+    // nothing named so: what the screen looks like
+    let (x, y, w, h, rgba) = native::capture_cursor_monitor_rect().ok_or("не получилось снять экран")?;
+    let b64 = clip::encode_rgba(w, h, rgba).ok_or("не получилось снять экран")?;
+    let p = llm::ask_agent(cfg, screen::vision_prompt(said), vec![b64]).ok().and_then(|r| screen::vision_point(&r, (x, y, w, h)));
+    p.map(|p| (p.0, p.1, target.to_string())).ok_or_else(|| "на экране такого нет".to_string())
+}
+
+/// The video meant, on the page in front; a page just opened gets the time to fill.
+fn pick_video(how: &quick::Pick, id: u64, wait: bool) -> Option<(i32, i32, String)> {
+    let here = pick_here(how, id, wait);
+    let fg = screen::foreground();
+    if here.is_some() || command::site_in_front(&wintext::title(fg)) != "youtube" {
+        return here;
+    }
+    // the results begin with an advertisement and a row of Shorts: the videos themselves are lower
+    const STEP: i32 = 5;
+    let mut all = screen::elements(fg);
+    let at = |list: &[screen::Elem], name: &str| list.iter().find(|e| e.name == name).map(|e| (e.x, e.y, e.name.clone()));
+    for down in 1..=3 {
+        let gone = || proof::CHAIN_ID.load(std::sync::atomic::Ordering::SeqCst) != id || screen::foreground() != fg;
+        if gone() || screen::scroll(-STEP).is_err() {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(350));
+        if gone() {
+            return None;
+        }
+        let now = screen::elements(fg);
+        for e in &now {
+            if !all.iter().any(|a| a.name == e.name) {
+                all.push(e.clone());
+            }
+        }
+        let Some(name) = quick::choose(&all, how).map(|e| e.name.clone()) else { continue };
+        if at(&now, &name).is_none() {
+            // it was higher up
+            let _ = screen::scroll(STEP * down);
+        }
+        // the page has stopped: the place is the last one
+        std::thread::sleep(Duration::from_millis(250));
+        return at(&screen::elements(fg), &name);
+    }
+    None
+}
+
+/// Among the videos seen now.
+fn pick_here(how: &quick::Pick, id: u64, wait: bool) -> Option<(i32, i32, String)> {
+    let t0 = Instant::now();
+    let limit = Duration::from_millis(if wait { 7000 } else { 900 });
+    let mut last: Option<(i32, i32, String)> = None;
+    loop {
+        let fg = screen::foreground();
+        let elems = screen::elements(fg);
+        // the list still grows or moves: the same one at the same place twice in a row
+        let found = quick::choose(&elems, how).map(|e| (e.x, e.y, e.name.clone()));
+        if found.is_some() && found == last {
+            return found;
+        }
+        // the title is still the address: the page has only begun to load
+        let title = wintext::title(fg);
+        let loading = title.contains("results?search_query=") || proof::blank(&title);
+        let over = t0.elapsed() > limit + Duration::from_millis(if found.is_some() { 3000 } else if loading { 9000 } else { 0 });
+        if over || proof::CHAIN_ID.load(std::sync::atomic::Ordering::SeqCst) != id {
+            return found;
+        }
+        last = found;
+        std::thread::sleep(Duration::from_millis(if last.is_some() { 180 } else { 400 }));
     }
 }
 
-/// A step in a few words for the card: "нажать «Далее»".
+/// "На весь экран": the player's own button, its key, or the window itself.
+fn full_screen(on: bool) -> command::Cmd {
+    use command::Cmd;
+    let fg = screen::foreground();
+    let elems = screen::elements(fg);
+    let has = |list: &[&str]| elems.iter().find(|e| e.role == "button" && list.iter().any(|w| e.name.to_lowercase().starts_with(w)));
+    let out = has(&["выйти из полноэкранного", "выход из полноэкранного", "exit full", "свернуть видео"]);
+    let into = has(&["во весь экран", "на весь экран", "полноэкранный режим", "полный экран", "full screen", "fullscreen", "enter full"]);
+    let click = |e: &screen::Elem| Cmd::ClickAt { x: e.x, y: e.y, name: e.name.clone(), how: 0, risky: false };
+    match (on, into, out) {
+        (true, Some(e), _) | (false, _, Some(e)) => click(e),
+        (true, None, Some(_)) => Cmd::Done(true, "Уже на весь экран".into()),
+        // a video leaves the full screen by Esc, the browser itself (F11) only by F11
+        (false, _, None) if proof::in_browser(fg) && native::covers_monitor(fg) => {
+            command::press(&[0x1B], 1);
+            let left = (0..9).any(|_| {
+                std::thread::sleep(Duration::from_millis(80));
+                !native::covers_monitor(fg)
+            });
+            if left || screen::foreground() != fg { Cmd::Done(true, "Готово".into()) } else { Cmd::Combo(vec![0x7A], 1) }
+        }
+        (false, _, None) => Cmd::Combo(vec![0x1B], 1),
+        // F11 once more would leave it
+        (true, None, None) if proof::in_browser(fg) && native::covers_monitor(fg) => Cmd::Done(true, "Уже на весь экран".into()),
+        (true, None, None) if proof::in_browser(fg) => Cmd::Combo(vec![0x7A], 1),
+        (true, None, None) => Cmd::Maximize,
+    }
+}
+
 fn step_words(c: &command::Cmd) -> String {
     use command::Cmd;
     match c {
+        Cmd::Pick(how) => format!("включить {}", how.words()),
+        Cmd::Skip => "пропустить".into(),
+        Cmd::Full(true) => "развернуть на весь экран".into(),
+        Cmd::Full(false) => "выйти из полного экрана".into(),
         Cmd::Click { target, .. } => format!("нажать «{target}»"),
-        Cmd::ClickAt { name, .. } if !name.is_empty() => format!("нажать «{name}»"),
+        Cmd::ClickAt { name, .. } if !name.is_empty() => format!("нажать «{}»", screen::short(name, 60)),
         Cmd::ClickAt { .. } | Cmd::ClickMark => "нажать".into(),
         Cmd::ClickNumber(n) => format!("нажать {n}"),
         Cmd::TypeAt { text, .. } | Cmd::TypeInto { text, .. } | Cmd::Type(text) => format!("написать «{}»", text.chars().take(30).collect::<String>()),
@@ -7670,6 +8841,17 @@ fn step_words(c: &command::Cmd) -> String {
         Cmd::Play(q) => format!("включить «{q}»"),
         Cmd::CloseTab(n) => format!("закрыть вкладку {n}"),
         Cmd::Scroll(_) => "прокрутить".into(),
+        Cmd::Send => "отправить".into(),
+        Cmd::Close(n) => format!("закрыть {n}"),
+        Cmd::PlaySc(q) => format!("включить «{q}» на SoundCloud"),
+        Cmd::Similar | Cmd::SimilarTo { .. } => "включить похожее".into(),
+        Cmd::CloseOthers => "закрыть остальные вкладки".into(),
+        Cmd::MouseCenter => "поставить курсор в центр".into(),
+        Cmd::Project { .. } => "открыть проект".into(),
+        Cmd::Volume { set: Some(v), .. } => format!("громкость {v}%"),
+        Cmd::Volume { .. } => "поменять громкость".into(),
+        Cmd::Media(_) => "управлять плеером".into(),
+        Cmd::Keys(..) | Cmd::Combo(..) => "нажать клавиши".into(),
         _ => "следующий шаг".into(),
     }
 }
@@ -7679,8 +8861,15 @@ fn step_words(c: &command::Cmd) -> String {
 /// The voice helper is switched on (for the search in the settings).
 static HELPER_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn like_button(elems: Vec<screen::Elem>) -> Option<screen::Elem> {
+    elems.into_iter().filter(|e| e.role == "button" || e.role == "check").find(|e| {
+        let n = e.name.to_lowercase();
+        (n.contains("нравится") || n.starts_with("like") || n.contains("like this")) && !n.contains("не нравится") && !n.contains("dislike")
+    })
+}
+
 fn is_problem(text: &str) -> bool {
-    ["Не ", "Нет ", "Ошибка", "Сначала", "Пока нечего", "В этом окне", "Ты двигал", "Windows не", "Номера"].iter().any(|p| text.starts_with(p))
+    ["Не ", "Нет ", "Ошибка", "Сначала", "Пока нечего", "В этом окне", "Ты двигал", "Ты взял", "Браузер не", "Лимит", "Windows не", "Номера"].iter().any(|p| text.starts_with(p))
 }
 
 fn parse_color(hex: &str) -> Option<slint::Color> {

@@ -104,7 +104,7 @@ In the window: **Esc** closes one thing at a time: the recording, the answer ove
 Off at first. Switch it on in the settings: "Voice and helper" → "Voice helper". It understands Russian best: the ready commands are Russian, other languages go through the AI.
 
 - **Hold the right Shift**, speak and let go. Or tap it: the helper listens until you tap again.
-- It opens programs and sites, plays and pauses music, changes the volume, sets timers, presses buttons, tells what is on the screen and points at the place you ask about.
+- It opens programs and sites, closes tabs, plays and pauses music, finds similar songs, changes the volume, sets timers and reminders, presses buttons, tells what is on the screen and points at the place you ask about.
 - What it remembers about you is listed in the settings and can be deleted there.
 - Before closing a program, shutting down the computer or giving a task to Claude Code it asks "yes or no".
 - It does not listen while a full-screen game is running.

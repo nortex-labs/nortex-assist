@@ -121,6 +121,8 @@ pub struct Config {
     pub mascot: Option<u8>,
     /// By the name: after a command it hears this many seconds without the name (None = 30)
     pub voice_follow: Option<u32>,
+    /// Timers and reminders still to ring (when, Unix seconds; of what): kept over a restart
+    pub reminders: Vec<(i64, String)>,
     /// The keys (virtual-key codes; None = the right Shift for both, F9 for a test)
     pub voice_hold_vk: Option<u32>,
     pub voice_tap_vk: Option<u32>,
@@ -524,6 +526,10 @@ pub fn real_data_dir() -> PathBuf {
 /// read without changing them.
 #[cfg(feature = "test-copy")]
 pub fn import_real_keys(cfg: &mut Config) {
+    // the checks never touch the real settings
+    if cfg!(feature = "lab") {
+        return;
+    }
     let dir = real_data_dir();
     let Some(store) = crate::crypto::Store::open_read_only(&dir) else { return };
     let Ok(raw) = std::fs::read(dir.join("config.bin")) else { return };

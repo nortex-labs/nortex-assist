@@ -330,6 +330,9 @@ msgstr "“make an expenses table on the desktop” — Claude does it"
 msgid "сдвинь мышь или F9 — пауза, «продолжай» — дальше, «стоп» или Esc — хватит"
 msgstr "move the mouse or F9 — pause, “go on” — continue, “stop” or Esc — enough"
 
+msgid "«найди похожую песню», «ютуб на весь экран», «листай ниже», «закрой остальные вкладки»"
+msgstr "“find a similar song”, “YouTube over the whole screen”, “scroll down”, “close the other tabs”"
+
 msgid "«не то» — спрошу, что нужно было, и запомню на будущее"
 msgstr "“not that” — I ask what you meant and remember it"
 
