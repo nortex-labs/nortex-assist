@@ -1,7 +1,7 @@
 import { ScrollView, ListView, TextEdit, Palette } from "std-widgets.slint";
 import { ThumbItem, HistItem, BlockItem, FileItem, FeedItem, HintRow, MemItem, KeyRow, NewsVersion, ModelRow, Theme, Tip, TipArea, Panel, Logo, Mascot, Chip, BarItem, Notice, IconButton, KeyCombo, Button, LinkText, Toggle, Segmented, Field, KeyCapture, OpacitySlider, Stepper, AccentPicker, LangToggle, SourcesRow, SourceLink, AnswerBlock, Thinking, Wave, RecDot, ModelChip, Select, Guide, SettingRow, SettingBox, FoldBox, NavItem, ProviderCard, NewsTag, ColorDot } from "common.slint";
-export { ThumbItem, HistItem, BlockItem, FileItem, SourceItem, FeedItem, HintRow, MemItem, KeyRow, NewsItem, NewsVersion, ModelRow, Theme, Tip, Guide } from "common.slint";
-export { VoicePill, InkShape, InkText, InkClose, InkClear, InkOverlay, TaskCard, LabelPos, LabelsOverlay, EarDot, WakeSetup, SnipWindow } from "windows.slint";
+export { ThumbItem, HistItem, BlockItem, FileItem, SourceItem, PicItem, FeedItem, HintRow, MemItem, KeyRow, NewsItem, NewsVersion, ModelRow, Theme, Tip, Guide } from "common.slint";
+export { VoicePill, InkShape, InkText, InkClose, InkClear, InkOverlay, LabelPos, LabelsOverlay, MenuWindow, WakeSetup, SnipWindow } from "windows.slint";
 
 export component MainWindow inherits Window {
     no-frame: true;
@@ -12,12 +12,28 @@ export component MainWindow inherits Window {
     default-font-family: "Segoe UI";
     default-font-size: 13px;
     preferred-width: 380px;
-    preferred-height: 220px;
-    min-width: root.overlay-view ? 1px : root.min-w;
-    min-height: root.overlay-view ? 1px : root.min-h;
+    preferred-height: 105px;
+    min-width: 1px;
+    min-height: 1px;
 
-    in property <length> min-w: 300px;
-    in property <length> min-h: 180px;
+    // One width; the height follows what is in the window, up to `max-h`, then the answer scrolls. A talk
+    // has room from the start, so that the field under it does not run away with every line.
+    // Rust makes the window this big (`App::fit_window`). The settings and the history have a size of their own.
+    in property <length> max-h: 480px;
+    property <length> body-h;
+    in-out property <bool> menu-open;
+    // where the button of the services is
+    out property <length> menu-x: 37px;
+    callback menu-changed();
+    changed menu-open => { root.menu-changed(); }
+    property <length> head-h: root.panel-open ? 44px : 32px;
+    out property <length> want-w: root.panel-open ? 680px : 380px;
+    out property <length> want-h: root.panel-open ? 560px : min(root.max-h, max(root.empty ? 0px : 320px, root.head-h + composer-box.height + root.body-h));
+    callback size-changed();
+    changed want-w => { root.size-changed(); }
+    changed want-h => { root.size-changed(); }
+    callback show-screen();
+    callback last-question();
     in property <float> win-opacity: 1.0;
     // false for a moment before the window fades in
     in property <bool> appear-on: true;
@@ -56,10 +72,6 @@ export component MainWindow inherits Window {
     callback model-row-picked(int);
     callback copy-turn(int);
     callback rate-answer(int, int);
-    callback toggle-more(int);
-    // the last talks, offered by the empty window
-    in property <[HistItem]> recent;
-    callback recent-picked(int);
 
     // ---- what the mascot says in the chat: an update, the news, a missing key… ----
     in property <string> notice-title;
@@ -217,8 +229,6 @@ export component MainWindow inherits Window {
     property <bool> panel-open: root.settings-open || root.history-open || root.setup-step > 0;
     // only for screenshots of the demo scenes
     in property <bool> demo-hover;
-    // the usual window is low: the empty screen packs itself tighter
-    property <bool> low: root.height < 360px;
     property <bool> empty: root.feed.length == 0 && root.status-text == "" && !root.busy;
     property <bool> fold-prompt: false;
 
@@ -249,6 +259,7 @@ export component MainWindow inherits Window {
     // modes: 0 "Повседневный", 1 "Для тестов", 2 "Свой", -1 changed by hand
     in property <int> mode-index;
     in property <bool> demo-mode-menu;
+    changed demo-mode-menu => { root.menu-open = root.demo-mode-menu; }
     in property <bool> own-saved;
     in property <string> own-desc;
     callback mode-picked(int);
@@ -257,8 +268,6 @@ export component MainWindow inherits Window {
     callback escape-pressed();
     callback drag-start();
     callback drag-move();
-    callback resize-start();
-    callback resize-move();
     // settings
     callback provider-picked(int);
     in property <bool> claude-available;
@@ -302,6 +311,10 @@ export component MainWindow inherits Window {
 
     root-scope := FocusScope {
         key-pressed(e) => {
+            if (e.text == Key.Escape && root.menu-open) {
+                root.menu-open = false;
+                return accept;
+            }
             if (e.text == Key.Escape && (!root.pinned || root.busy || root.recording || root.panel-open)) {
                 root.escape-pressed();
                 return accept;
@@ -383,7 +396,7 @@ export component MainWindow inherits Window {
             VerticalLayout {
                 // ---- header: who talks, who answers; history, settings, close. Double click pins the window ----
                 Rectangle {
-                    height: 44px;
+                    height: root.head-h;
                     background: root.settings-open ? transparent : Theme.bar;
                     TouchArea {
                         pointer-event(e) => {
@@ -398,48 +411,24 @@ export component MainWindow inherits Window {
                     }
                     // the chat
                     if !root.panel-open: HorizontalLayout {
-                        padding-left: 10px;
+                        padding-left: 9px;
                         padding-right: 6px;
                         spacing: 2px;
-                        Mascot { y: 7px; size: 30px; kind: root.mascot-kind; busy: root.busy; }
-                        if root.width >= 350px: Rectangle {
-                            width: max(nm.preferred-width, root.busy ? st.preferred-width : 0px) + 18px;
-                            nm := Text {
-                                x: 8px;
-                                y: root.busy ? 5px : 12px;
-                                animate y { duration: 160ms; easing: ease-out; }
-                                text: "Nortex";
-                                color: Theme.fg;
-                                font-size: 14px;
-                                font-weight: 600;
-                            }
-                            st := Text {
-                                x: 8px;
-                                y: 22px;
-                                text: root.thinking ? @tr("думает…") : @tr("пишет…");
-                                color: Theme.accent-text;
-                                font-size: 12px;
-                                opacity: root.busy ? 1 : 0;
-                                animate opacity { duration: 160ms; }
-                            }
-                        }
-                        if root.width < 350px: Rectangle { width: 6px; }
+                        Mascot { y: 5px; size: 24px; kind: root.mascot-kind; busy: root.busy; }
+                        Rectangle { width: 4px; }
                         ModelChip {
-                            y: 9px;
-                            text: root.width < 460px ? root.model-short : root.model-text;
+                            y: 4px;
+                            text: root.model-text;
                             ok: root.has-key;
-                            rows: root.model-rows;
-                            current: root.provider-index;
-                            mode: root.mode-index;
-                            room: root.height - 44px;
-                            max-w: max(64px, min(190px, root.width - (root.width >= 350px ? 272px : 214px)));
-                            demo-open: root.demo-mode-menu;
-                            picked(i) => { root.model-row-picked(i); }
-                            mode-picked(i) => { root.mode-picked(i); }
+                            max-w: 150px;
+                            clicked => {
+                                root.menu-x = self.absolute-position.x;
+                                root.menu-open = !root.menu-open;
+                            }
                         }
                         Rectangle { horizontal-stretch: 1; }
                         IconButton {
-                            y: 8px;
+                            y: 3px;
                             icon: @image-url("icons/l-pin.svg");
                             active: root.pinned;
                             tip: root.pinned ? @tr("Окно закреплено и не прячется.\nНажми, чтобы открепить") : @tr("Закрепить окно: оно не будет прятаться,\nкогда кликаешь в другое место или жмёшь Esc");
@@ -447,25 +436,25 @@ export component MainWindow inherits Window {
                         }
                         // only when there is a dialog to leave: the empty window is a new chat already
                         if root.feed.length > 0 && !root.busy: IconButton {
-                            y: 8px;
+                            y: 3px;
                             icon: @image-url("icons/l-plus.svg");
                             tip: @tr("Новый чат (Ctrl+N).\nЭтот диалог останется в истории");
                             clicked => { root.new-chat(); }
                         }
                         IconButton {
-                            y: 8px;
+                            y: 3px;
                             icon: @image-url("icons/l-history.svg");
                             tip: @tr("История");
                             clicked => { root.toggle-history(); }
                         }
                         IconButton {
-                            y: 8px;
+                            y: 3px;
                             icon: @image-url("icons/l-settings.svg");
                             tip: @tr("Настройки");
                             clicked => { root.toggle-settings(); }
                         }
                         IconButton {
-                            y: 8px;
+                            y: 3px;
                             icon: @image-url("icons/l-close.svg");
                             tip: @tr("Спрятать окно (Esc). Программа остаётся в трее.\nДвойной щелчок по полосе — закрепить окно");
                             clicked => { root.hide-window(); }
@@ -508,103 +497,41 @@ export component MainWindow inherits Window {
                             clicked => { root.hide-window(); }
                         }
                     }
-                    if !root.settings-open: Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+                    if root.panel-open && !root.settings-open: Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
                 }
 
-                // ---- the empty window: the last talks to go on with, or the first hello ----
+                // ---- the empty window: only the field; over it what has to be said, if anything ----
                 if !root.panel-open && root.empty: Panel {
                     vertical-stretch: 1;
-                    if root.notice-title != "": HorizontalLayout {
-                        padding: 10px;
-                        padding-bottom: 4px;
+                    VerticalLayout {
                         alignment: start;
-                        Notice {
-                            room: root.width - 22px;
-                            title: root.notice-title;
-                            text: root.notice-text;
-                            yes: root.notice-yes;
-                            no: root.notice-no;
-                            level: root.notice-level;
-                            agreed => { root.notice-agreed(); }
-                            declined => { root.notice-declined(); }
-                        }
-                    }
-                    if root.recent.length == 0 || !root.has-key: VerticalLayout {
-                        vertical-stretch: 1;
-                        alignment: center;
-                        padding: 10px;
-                        spacing: root.low ? 6px : 10px;
-                        if !root.low || root.notice-title == "": HorizontalLayout {
-                            alignment: center;
-                            Mascot { size: root.low ? 40px : 64px; kind: root.mascot-kind; }
-                        }
-                        Text {
-                            text: root.has-key ? @tr("Первый раз? Спроси что угодно") : @tr("Добавь ключ, чтобы начать");
-                            color: Theme.fg;
-                            font-size: 14px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                        }
-                        if root.has-key && root.hints.length > 0: HorizontalLayout {
-                            alignment: center;
-                            spacing: 7px;
-                            Text { text: @tr("или нажми"); color: Theme.muted; font-size: 12px; vertical-alignment: center; }
-                            KeyCombo { keys: root.hints[0].keys; }
-                            Text { text: @tr("на любом тексте"); color: Theme.muted; font-size: 12px; vertical-alignment: center; }
-                        }
-                        if !root.has-key && !root.low: Text {
-                            text: @tr("Ключ бесплатный, его выдают Google (Gemini) или Groq. Это займёт минуту.");
-                            color: Theme.muted;
-                            font-size: 12px;
-                            wrap: TextWrap.word-wrap;
-                            horizontal-alignment: center;
+                        if root.notice-title != "": HorizontalLayout {
+                            padding: 10px;
+                            padding-bottom: 4px;
+                            alignment: start;
+                            Notice {
+                                room: root.width - 22px;
+                                title: root.notice-title;
+                                text: root.notice-text;
+                                yes: root.notice-yes;
+                                no: root.notice-no;
+                                level: root.notice-level;
+                                agreed => { root.notice-agreed(); }
+                                declined => { root.notice-declined(); }
+                            }
                         }
                         if !root.has-key: HorizontalLayout {
-                            alignment: center;
+                            padding: 12px;
+                            padding-bottom: 4px;
+                            spacing: 10px;
+                            Text { text: @tr("Добавь ключ, чтобы начать"); color: Theme.fg; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
                             Button { text: @tr("Открыть настройки"); primary: true; clicked => { root.toggle-settings(); } }
                         }
-                    }
-                    if root.recent.length > 0 && root.has-key: VerticalLayout {
-                        vertical-stretch: 1;
-                        alignment: root.low ? LayoutAlignment.center : LayoutAlignment.start;
-                        padding: root.low ? 4px : 10px;
-                        spacing: root.low ? 2px : 5px;
-                        if !root.low: HorizontalLayout {
-                            padding-left: 4px;
-                            Text { text: @tr("Продолжить"); color: Theme.muted; font-size: 12px; }
-                        }
-                        for r[i] in root.recent: Rectangle {
-                            height: root.low ? 34px : 50px;
-                            border-radius: 10px;
-                            background: rta.pressed ? Theme.line-strong : rta.has-hover ? Theme.raised : Theme.dark ? #16181d : #f4f5f9;
-                            animate background { duration: 120ms; }
-                            accessible-role: button;
-                            accessible-label: r.title;
-                            accessible-action-default => { root.recent-picked(i); }
-                            Image {
-                                x: 11px;
-                                y: (parent.height - self.height) / 2;
-                                width: 15px;
-                                height: 15px;
-                                source: r.kind == 1 ? @image-url("icons/l-shot.svg") : r.kind == 2 ? @image-url("icons/l-mic.svg") : @image-url("icons/l-text.svg");
-                                colorize: Theme.accent-text;
-                            }
-                            Text {
-                                x: 36px;
-                                y: root.low ? (parent.height - self.height) / 2 : 7px;
-                                width: parent.width - 36px - rw.width - 20px;
-                                text: r.title;
-                                color: Theme.fg;
-                                font-size: 13px;
-                                overflow: TextOverflow.elide;
-                            }
-                            if !root.low: Text { x: 36px; y: 26px; width: parent.width - 48px; text: r.sub; color: Theme.muted; font-size: 12px; overflow: TextOverflow.elide; }
-                            rw := Text { x: parent.width - self.width - 11px; y: root.low ? (parent.height - self.height) / 2 : 8px; text: r.when; color: Theme.subtle; font-size: 12px; }
-                            rta := TipArea {
-                                tip: root.low ? r.sub : "";
-                                mouse-cursor: MouseCursor.pointer;
-                                clicked => { root.recent-picked(i); }
-                            }
+                        // where the content really ends (see `feed-end`)
+                        Rectangle {
+                            height: 0px;
+                            init => { root.body-h = self.y; }
+                            changed y => { root.body-h = self.y; }
                         }
                     }
                 }
@@ -618,11 +545,17 @@ export component MainWindow inherits Window {
                         property <length> content-end;
                         property <length> last-top;
                         property <length> room: self.visible-width - 24px;
-                        content-height: max(self.visible-height, self.content-end);
+                        // the window is as tall as the newest question with its answer; the older ones are above
+                        property <length> top: max(0px, self.last-top - 8px);
+                        property <length> need: self.content-end - self.top;
+                        init => { root.body-h = self.need; }
+                        changed need => { root.body-h = self.need; }
+                        changed visible-height => { self.content-y = -self.top; }
+                        content-height: max(self.top + self.visible-height, self.content-end);
                         content-width: self.visible-width;
                         // a new question: bring it to the top of the view
                         changed last-top => {
-                            self.content-y = -max(0px, self.last-top - 8px);
+                            self.content-y = -self.top;
                         }
                         VerticalLayout {
                             padding-left: 12px;
@@ -646,6 +579,20 @@ export component MainWindow inherits Window {
                                     if (turn.newest) { feed-sv.last-top = self.y; }
                                 }
                                 Timer { interval: 16ms; running: t.fresh && !turn.shown; triggered => { turn.shown = true; } }
+                                // the pictures sent with the question
+                                if t.shots.length > 0: HorizontalLayout {
+                                    alignment: end;
+                                    spacing: 5px;
+                                    for p in t.shots: Rectangle {
+                                        property <length> side: t.shots.length == 1 ? 130px : 64px;
+                                        property <float> ratio: p.img.width / max(1, p.img.height);
+                                        height: min(self.side, self.width / self.ratio);
+                                        width: min(self.side * self.ratio, feed-sv.room * 0.7);
+                                        border-radius: 12px;
+                                        clip: true;
+                                        Image { source: p.img; width: 100%; height: 100%; image-fit: cover; }
+                                    }
+                                }
                                 HorizontalLayout {
                                     alignment: end;
                                     Rectangle {
@@ -714,14 +661,8 @@ export component MainWindow inherits Window {
                                                     b: b;
                                                     first: i == 0;
                                                     scale: root.text-scale;
+                                                    room: ans.most - 24px;
                                                     copy-code(c) => { root.copy-code(c); }
-                                                }
-                                                if t.more: HorizontalLayout {
-                                                    alignment: start;
-                                                    LinkText {
-                                                        text: t.more-open ? @tr("Свернуть") : @tr("Подробнее…");
-                                                        clicked => { root.toggle-more(ti); }
-                                                    }
                                                 }
                                                 // "Ответила Gemini — у Groq кончился лимит"
                                                 if t.note != "": Text {
@@ -729,6 +670,31 @@ export component MainWindow inherits Window {
                                                     color: Theme.subtle;
                                                     font-size: 12px;
                                                     wrap: TextWrap.word-wrap;
+                                                }
+                                                // what it looks like: a click opens the page of the picture
+                                                if t.pics.length > 0: HorizontalLayout {
+                                                    alignment: start;
+                                                    spacing: 5px;
+                                                    for p in t.pics: Rectangle {
+                                                        width: 72px;
+                                                        height: 72px;
+                                                        border-radius: 8px;
+                                                        clip: true;
+                                                        accessible-role: button;
+                                                        accessible-label: p.title;
+                                                        accessible-action-default => { root.open-source(p.url); }
+                                                        Image { source: p.img; width: 100%; height: 100%; image-fit: cover; }
+                                                        Rectangle { background: pic-ta.has-hover ? #ffffff28 : transparent; }
+                                                        pic-ta := TipArea {
+                                                            tip: p.title;
+                                                            mouse-cursor: MouseCursor.pointer;
+                                                            clicked => { root.open-source(p.url); }
+                                                        }
+                                                    }
+                                                }
+                                                if t.pics-more != "": HorizontalLayout {
+                                                    alignment: start;
+                                                    LinkText { text: @tr("Ещё картинки в Google"); clicked => { root.open-source(t.pics-more); } }
                                                 }
                                                 // looked up on the web: a small mark, and the pages under "Источники"
                                                 if t.web: SourcesRow {
@@ -821,6 +787,248 @@ export component MainWindow inherits Window {
                                 changed y => { feed-sv.content-end = self.y + 12px; }
                             }
                         }
+                    }
+                }
+
+                // ---- the field, always at the bottom: first the words, under them the buttons ----
+                composer-box := Rectangle {
+                    property <bool> shown: root.composer-on && !root.panel-open && !root.overlay-view;
+                    // grows with the text, up to about five lines
+                    property <length> text-h: (root.recording || root.transcribing) ? 22px : min(max(22px, inp.preferred-height + 2px), 100px);
+                    visible: shown;
+                    height: shown ? 51px + self.text-h + (root.thumbs.length > 0 ? 68px : 0px) + (root.files.length > 0 ? 32px : 0px) : 0px;
+                    clip: true;
+                    Rectangle {
+                        x: 7px;
+                        y: 2px;
+                        width: parent.width - 14px;
+                        height: parent.height - 9px;
+                        background: Theme.field;
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: inp.has-focus ? Theme.accent.with-alpha(0.7) : Theme.line-strong;
+                        animate border-color { duration: 160ms; }
+                        TouchArea { mouse-cursor: MouseCursor.text; clicked => { inp.focus(); } }
+                    VerticalLayout {
+                        padding: 5px;
+                        spacing: 4px;
+                        alignment: start;
+                        if root.thumbs.length > 0: HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            for t[i] in root.thumbs: Rectangle {
+                                width: 64px;
+                                height: 64px;
+                                border-radius: 9px;
+                                border-width: 1px;
+                                border-color: Theme.line-strong;
+                                clip: true;
+                                Image { source: t.img; image-fit: ImageFit.cover; width: parent.width; height: parent.height; }
+                                Rectangle {
+                                    background: #000000;
+                                    opacity: tta.has-hover ? 0.55 : 0;
+                                    animate opacity { duration: 140ms; }
+                                }
+                                Image {
+                                    source: @image-url("icons/l-close.svg");
+                                    width: 16px;
+                                    height: 16px;
+                                    colorize: #ffffff;
+                                    opacity: tta.has-hover ? 1 : 0;
+                                    animate opacity { duration: 140ms; }
+                                }
+                                tta := TipArea {
+                                    tip: @tr("Убрать эту картинку");
+                                    mouse-cursor: MouseCursor.pointer;
+                                    clicked => { root.remove-image(i); }
+                                }
+                            }
+                        }
+                        if root.files.length > 0: HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            height: 28px;
+                            for f[i] in root.files: Rectangle {
+                                width: min(fchip.preferred-width + 8px, 190px);
+                                height: 28px;
+                                border-radius: 8px;
+                                background: Theme.raised;
+                                fchip := HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 6px;
+                                    spacing: 6px;
+                                    Image {
+                                        source: f.folder ? @image-url("icons/folder.svg") : @image-url("icons/file.svg");
+                                        width: 13px;
+                                        height: 13px;
+                                        y: (parent.height - self.height) / 2;
+                                        colorize: Theme.muted;
+                                    }
+                                    Text { text: f.name; color: Theme.fg; font-size: 12px; vertical-alignment: center; overflow: TextOverflow.elide; }
+                                    if f.info != "": Text { text: f.info; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                                    Image {
+                                        source: @image-url("icons/l-close.svg");
+                                        width: 11px;
+                                        height: 11px;
+                                        y: (parent.height - self.height) / 2;
+                                        colorize: fca.has-hover ? Theme.fg : Theme.muted;
+                                    }
+                                }
+                                fca := TipArea {
+                                    tip: @tr("Убрать из вопроса");
+                                    mouse-cursor: MouseCursor.pointer;
+                                    clicked => { root.remove-file(i); }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            height: composer-box.text-h;
+                            Rectangle {
+                                x: 6px;
+                                width: parent.width - 12px;
+                                // voice: recording or turning speech into text, instead of the text
+                                if root.recording || root.transcribing: HorizontalLayout {
+                                    spacing: 8px;
+                                    padding-left: 4px;
+                                    if root.recording: RecDot { y: (parent.height - self.height) / 2; }
+                                    if root.recording: Wave { levels: root.rec-levels; horizontal-stretch: 1; }
+                                    if root.recording: Text { text: root.rec-time; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                                    if root.transcribing: Thinking { text: @tr("Распознаю"); size: 13px; horizontal-stretch: 1; }
+                                }
+                                FocusScope {
+                                    visible: !root.recording && !root.transcribing;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    capture-key-pressed(e) => {
+                                        if (e.modifiers.control && !e.modifiers.alt) {
+                                            if (e.text == "м" || e.text == "М") { inp.paste(); return accept; }
+                                            if (e.text == "ф" || e.text == "Ф") { inp.select-all(); return accept; }
+                                            if (e.text == "с" || e.text == "С") { inp.copy(); return accept; }
+                                            if (e.text == "ч" || e.text == "Ч") { inp.cut(); return accept; }
+                                        }
+                                        if (e.modifiers.shift && e.text == Key.Insert) { inp.paste(); return accept; }
+                                        // Enter sends the question, Shift+Enter starts a new line
+                                        if (e.text == Key.Return && !e.modifiers.shift) { root.submit(inp.text); return accept; }
+                                        // Up in the empty field: the last question again
+                                        if (e.text == Key.UpArrow && inp.text == "") { root.last-question(); inp.select-all(); return accept; }
+                                        return reject;
+                                    }
+                                    // The text wraps; a bare TextInput never scrolls by itself, so
+                                    // `cursor-position-changed` moves the Flickable to the cursor.
+                                    comp-fl := Flickable {
+                                        y: -3px;
+                                        width: parent.width;
+                                        height: parent.height + 6px;
+                                        interactive: false;
+                                        content-width: self.width;
+                                        content-height: inp.height;
+                                        inp := TextInput {
+                                            width: comp-fl.width;
+                                            height: max(comp-fl.height, self.preferred-height);
+                                            vertical-alignment: center;
+                                            text <=> root.composer-text;
+                                            color: Theme.fg;
+                                            font-size: 14px;
+                                            single-line: false;
+                                            wrap: TextWrap.word-wrap;
+                                            selection-background-color: Theme.accent.with-alpha(0.35);
+                                            selection-foreground-color: Theme.fg;
+                                            cursor-position-changed(cpos) => {
+                                                if (cpos.y + comp-fl.content-y < 0px) {
+                                                    comp-fl.content-y = -cpos.y;
+                                                } else if (cpos.y + comp-fl.content-y > comp-fl.height - 22px) {
+                                                    comp-fl.content-y = comp-fl.height - cpos.y - 22px;
+                                                }
+                                            }
+                                            changed height => {
+                                                if (comp-fl.content-y < comp-fl.height - self.height) {
+                                                    comp-fl.content-y = min(0px, comp-fl.height - self.height);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.composer-text == "" && !root.recording && !root.transcribing: Text {
+                                    y: 0;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    vertical-alignment: center;
+                                    text: root.composer-placeholder;
+                                    color: Theme.subtle;
+                                    font-size: 14px;
+                                    overflow: TextOverflow.elide;
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 28px;
+                            spacing: 2px;
+                            IconButton {
+                                
+                                icon: @image-url("icons/l-plus.svg");
+                                width: 28px;
+                                height: 28px;
+                                tip: @tr("Прикрепить файлы.\nТекст из них попадёт в вопрос");
+                                clicked => { root.attach-pick(false); }
+                            }
+                            Rectangle {
+                                y: 1px;
+                                width: scr.preferred-width + 36px;
+                                height: 26px;
+                                border-radius: 13px;
+                                background: scr-ta.pressed ? Theme.line-strong : scr-ta.has-hover ? Theme.hover : Theme.raised;
+                                accessible-role: button;
+                                accessible-label: scr.text;
+                                accessible-action-default => { root.show-screen(); }
+                                Image { x: 9px; y: 6px; width: 14px; height: 14px; source: @image-url("icons/l-shot.svg"); colorize: Theme.muted; }
+                                scr := Text { x: 28px; height: parent.height; text: @tr("Показать экран"); color: Theme.fg; font-size: 12px; vertical-alignment: center; }
+                                scr-ta := TipArea {
+                                    tip: @tr("Снимок экрана к вопросу");
+                                    mouse-cursor: MouseCursor.pointer;
+                                    clicked => { root.show-screen(); }
+                                }
+                            }
+                            if root.web-can: Rectangle {
+                                width: 28px;
+                                IconButton {
+                                    icon: @image-url("icons/l-web.svg");
+                                    
+                                    width: 28px;
+                                    height: 28px;
+                                    active: root.web-check;
+                                    tip: root.web-check ? @tr("Проверка в интернете включена.\nНажми, чтобы выключить") : @tr("Проверить в интернете: нейросеть сначала\nпоищет, потом ответит. Без этого ищет сама,\nкогда не знает точно");
+                                    clicked => { root.web-toggle(); }
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            // speak; with something typed it sends; while an answer is coming it stops it
+                            Rectangle {
+                                property <bool> full: root.composer-text != "" || root.thumbs.length > 0 || root.files.length > 0;
+                                property <bool> lit: root.busy || self.full || root.recording;
+                                width: 28px;
+                                height: 28px;
+                                border-radius: 14px;
+                                background: self.lit ? (sta.pressed ? Theme.solid.darker(0.15) : sta.has-hover ? Theme.solid.brighter(0.08) : Theme.solid) : sta.has-hover ? Theme.raised : transparent;
+                                animate background { duration: 140ms; }
+                                accessible-role: button;
+                                accessible-label: root.busy ? @tr("Остановить") : self.full ? @tr("Отправить") : @tr("Сказать голосом");
+                                accessible-action-default => { sta.clicked(); }
+                                Image {
+                                    source: root.busy ? @image-url("icons/l-stop.svg") : parent.full && !root.recording ? @image-url("icons/l-arrow.svg") : root.recording ? @image-url("icons/l-check.svg") : @image-url("icons/l-mic.svg");
+                                    width: root.busy ? 11px : 15px;
+                                    height: self.width;
+                                    colorize: parent.lit ? Theme.solid-ink : Theme.muted;
+                                }
+                                sta := TipArea {
+                                    tip: root.busy ? @tr("Остановить ответ (Esc)") : root.recording ? @tr("Закончить запись") : parent.full ? @tr("Отправить (Enter). Shift+Enter — новая строка.\nCtrl+V в поле вставляет картинку из буфера") : @tr("Сказать голосом: нажми, говори, нажми ещё раз.\nИли зажми ") + root.voice-key + @tr(" в любом месте");
+                                    mouse-cursor: MouseCursor.pointer;
+                                    clicked => {
+                                        if (root.busy) { root.stop(); } else if (parent.full && !root.recording) { root.submit(root.composer-text); } else { root.mic-clicked(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     }
                 }
 
@@ -941,6 +1149,7 @@ export component MainWindow inherits Window {
                                                     b: b;
                                                     first: i == 0;
                                                     scale: root.text-scale;
+                                                    room: hv.room - 58px;
                                                     copy-code(c) => { root.copy-code(c); }
                                                 }
                                             }
@@ -1531,7 +1740,7 @@ export component MainWindow inherits Window {
                                             icon: @image-url("icons/l-sparkles.svg");
                                             label: @tr("Кто помогает");
                                             sub: @tr("маскот");
-                                            tip: @tr("Выбери, кто тебе помогает: слушает у курсора, отвечает внизу и показывает на экране.");
+                                            tip: @tr("Выбери, кто тебе помогает: отвечает на карточке, показывает на экране и сидит в чате.");
                                             HorizontalLayout {
                                                 spacing: 3px;
                                                 for k in [0, 1, 2, 3, 4, 5, 6, 7]: Rectangle {
@@ -1846,253 +2055,9 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                // ---- composer ----
-                composer-box := Rectangle {
-                    property <bool> shown: root.composer-on && !root.panel-open && !root.overlay-view;
-                    // the field is one line and grows with the text (up to about five lines)
-                    property <length> field-h: (root.recording || root.transcribing) ? 40px : min(max(40px, inp.preferred-height + 20px), 132px);
-                    visible: shown;
-                    background: Theme.bar;
-                    height: shown ? 14px + self.field-h + (root.thumbs.length > 0 ? 72px : 0px) + (root.files.length > 0 ? 34px : 0px) : 0px;
-                    animate height { duration: 160ms; easing: ease-out; }
-                    clip: true;
-                    VerticalLayout {
-                        padding: 7px;
-                        spacing: 6px;
-                        alignment: end;
-                        if root.thumbs.length > 0: HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
-                            for t[i] in root.thumbs: Rectangle {
-                                width: 64px;
-                                height: 64px;
-                                border-radius: 9px;
-                                border-width: 1px;
-                                border-color: Theme.line-strong;
-                                clip: true;
-                                Image { source: t.img; image-fit: ImageFit.cover; width: parent.width; height: parent.height; }
-                                Rectangle {
-                                    background: #000000;
-                                    opacity: tta.has-hover ? 0.55 : 0;
-                                    animate opacity { duration: 140ms; }
-                                }
-                                Image {
-                                    source: @image-url("icons/l-close.svg");
-                                    width: 16px;
-                                    height: 16px;
-                                    colorize: #ffffff;
-                                    opacity: tta.has-hover ? 1 : 0;
-                                    animate opacity { duration: 140ms; }
-                                }
-                                tta := TipArea {
-                                    tip: @tr("Убрать эту картинку");
-                                    mouse-cursor: MouseCursor.pointer;
-                                    clicked => { root.remove-image(i); }
-                                }
-                            }
-                        }
-                        if root.files.length > 0: HorizontalLayout {
-                            spacing: 6px;
-                            alignment: start;
-                            height: 28px;
-                            for f[i] in root.files: Rectangle {
-                                width: min(fchip.preferred-width + 8px, 190px);
-                                height: 28px;
-                                border-radius: 8px;
-                                background: Theme.raised;
-                                fchip := HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 6px;
-                                    spacing: 6px;
-                                    Image {
-                                        source: f.folder ? @image-url("icons/folder.svg") : @image-url("icons/file.svg");
-                                        width: 13px;
-                                        height: 13px;
-                                        y: (parent.height - self.height) / 2;
-                                        colorize: Theme.muted;
-                                    }
-                                    Text { text: f.name; color: Theme.fg; font-size: 12px; vertical-alignment: center; overflow: TextOverflow.elide; }
-                                    if f.info != "": Text { text: f.info; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
-                                    Image {
-                                        source: @image-url("icons/l-close.svg");
-                                        width: 11px;
-                                        height: 11px;
-                                        y: (parent.height - self.height) / 2;
-                                        colorize: fca.has-hover ? Theme.fg : Theme.muted;
-                                    }
-                                }
-                                fca := TipArea {
-                                    tip: @tr("Убрать из вопроса");
-                                    mouse-cursor: MouseCursor.pointer;
-                                    clicked => { root.remove-file(i); }
-                                }
-                            }
-                        }
-                        HorizontalLayout {
-                            height: composer-box.field-h;
-                            spacing: 6px;
-                            // the buttons stay at the bottom edge while the field grows upwards
-                            VerticalLayout {
-                                alignment: end;
-                                padding-bottom: 4px;
-                                IconButton {
-                                    icon: @image-url("icons/l-clip.svg");
-                                    width: 32px;
-                                    height: 32px;
-                                    tip: @tr("Прикрепить файлы.\nТекст из них попадёт в вопрос");
-                                    clicked => { root.attach-pick(false); }
-                                }
-                            }
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                background: Theme.field;
-                                border-radius: 20px;
-                                border-width: 1px;
-                                border-color: inp.has-focus ? Theme.accent.with-alpha(0.7) : Theme.line-strong;
-                                animate border-color { duration: 160ms; }
-                            HorizontalLayout {
-                                padding: 5px;
-                                padding-left: 13px;
-                                spacing: 4px;
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                    // voice: recording or turning speech into text, instead of the text
-                                    if root.recording || root.transcribing: HorizontalLayout {
-                                        spacing: 8px;
-                                        padding-left: 4px;
-                                        if root.recording: RecDot { y: (parent.height - self.height) / 2; }
-                                        if root.recording: Wave { levels: root.rec-levels; horizontal-stretch: 1; }
-                                        if root.recording: Text { text: root.rec-time; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
-                                        if root.transcribing: Thinking { text: @tr("Распознаю"); size: 13px; horizontal-stretch: 1; }
-                                    }
-                                    FocusScope {
-                                        visible: !root.recording && !root.transcribing;
-                                        width: parent.width;
-                                        height: parent.height;
-                                        capture-key-pressed(e) => {
-                                            if (e.modifiers.control && !e.modifiers.alt) {
-                                                if (e.text == "м" || e.text == "М") { inp.paste(); return accept; }
-                                                if (e.text == "ф" || e.text == "Ф") { inp.select-all(); return accept; }
-                                                if (e.text == "с" || e.text == "С") { inp.copy(); return accept; }
-                                                if (e.text == "ч" || e.text == "Ч") { inp.cut(); return accept; }
-                                            }
-                                            if (e.modifiers.shift && e.text == Key.Insert) { inp.paste(); return accept; }
-                                            // Enter sends the question, Shift+Enter starts a new line
-                                            if (e.text == Key.Return && !e.modifiers.shift) { root.submit(inp.text); return accept; }
-                                            return reject;
-                                        }
-                                        // The text wraps; a bare TextInput never scrolls by itself, so
-                                        // `cursor-position-changed` moves the Flickable to the cursor.
-                                        comp-fl := Flickable {
-                                            y: -3px;
-                                            width: parent.width;
-                                            height: parent.height + 6px;
-                                            interactive: false;
-                                            content-width: self.width;
-                                            content-height: inp.height;
-                                            inp := TextInput {
-                                                width: comp-fl.width;
-                                                height: max(comp-fl.height, self.preferred-height);
-                                                vertical-alignment: center;
-                                                text <=> root.composer-text;
-                                                color: Theme.fg;
-                                                font-size: 13px;
-                                                single-line: false;
-                                                wrap: TextWrap.word-wrap;
-                                                selection-background-color: Theme.accent.with-alpha(0.35);
-                                                selection-foreground-color: Theme.fg;
-                                                cursor-position-changed(cpos) => {
-                                                    if (cpos.y + comp-fl.content-y < 0px) {
-                                                        comp-fl.content-y = -cpos.y;
-                                                    } else if (cpos.y + comp-fl.content-y > comp-fl.height - 22px) {
-                                                        comp-fl.content-y = comp-fl.height - cpos.y - 22px;
-                                                    }
-                                                }
-                                                changed height => {
-                                                    if (comp-fl.content-y < comp-fl.height - self.height) {
-                                                        comp-fl.content-y = min(0px, comp-fl.height - self.height);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if root.composer-text == "" && !root.recording && !root.transcribing: Text {
-                                        y: 0;
-                                        width: parent.width;
-                                        height: parent.height;
-                                        vertical-alignment: center;
-                                        text: root.composer-placeholder;
-                                        color: Theme.subtle;
-                                        font-size: 13px;
-                                        overflow: TextOverflow.elide;
-                                    }
-                                }
-                                if root.web-can && !root.recording && !root.transcribing: VerticalLayout {
-                                    alignment: end;
-                                    IconButton {
-                                        icon: @image-url("icons/l-web.svg");
-                                        width: 30px;
-                                        height: 30px;
-                                        active: root.web-check;
-                                        tip: root.web-check ? @tr("Проверка в интернете включена.\nНажми, чтобы выключить") : @tr("Проверить в интернете: нейросеть сначала\nпоищет, потом ответит. Без этого ищет сама,\nкогда не знает точно");
-                                        clicked => { root.web-toggle(); }
-                                    }
-                                }
-                            }
-                            }
-                            VerticalLayout {
-                                alignment: end;
-                                padding-bottom: 2px;
-                                // speak; with something typed it sends; while an answer is coming it stops it
-                                Rectangle {
-                                    property <bool> full: root.composer-text != "" || root.thumbs.length > 0 || root.files.length > 0;
-                                    property <bool> lit: root.busy || self.full || root.recording;
-                                    width: 36px;
-                                    height: 36px;
-                                    border-radius: 18px;
-                                    background: self.lit ? (sta.pressed ? Theme.solid.darker(0.15) : sta.has-hover ? Theme.solid.brighter(0.08) : Theme.solid) : sta.has-hover ? Theme.raised : transparent;
-                                    animate background { duration: 140ms; }
-                                    accessible-role: button;
-                                    accessible-label: root.busy ? @tr("Остановить") : self.full ? @tr("Отправить") : @tr("Сказать голосом");
-                                    accessible-action-default => { sta.clicked(); }
-                                    Image {
-                                        source: root.busy ? @image-url("icons/l-stop.svg") : parent.full && !root.recording ? @image-url("icons/l-arrow.svg") : root.recording ? @image-url("icons/l-check.svg") : @image-url("icons/l-mic.svg");
-                                        width: root.busy ? 12px : 17px;
-                                        height: self.width;
-                                        colorize: parent.lit ? Theme.solid-ink : Theme.muted;
-                                    }
-                                    sta := TipArea {
-                                        tip: root.busy ? @tr("Остановить ответ (Esc)") : root.recording ? @tr("Закончить запись") : parent.full ? @tr("Отправить (Enter). Shift+Enter — новая строка.\nCtrl+V в поле вставляет картинку из буфера") : @tr("Сказать голосом: нажми, говори, нажми ещё раз.\nИли зажми ") + root.voice-key + @tr(" в любом месте");
-                                        mouse-cursor: MouseCursor.pointer;
-                                        clicked => {
-                                            if (root.busy) { root.stop(); } else if (parent.full && !root.recording) { root.submit(root.composer-text); } else { root.mic-clicked(); }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
-            // resize grip
-            Rectangle {
-                x: parent.width - 16px;
-                y: parent.height - 16px;
-                width: 16px;
-                height: 16px;
-                gta := TipArea {
-                    tip: @tr("Потяни, чтобы изменить размер окна");
-                    mouse-cursor: MouseCursor.nwse-resize;
-                    pointer-event(e) => {
-                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                            root.resize-start();
-                        }
-                    }
-                    moved => {
-                        if (self.pressed) { root.resize-move(); }
-                    }
-                }
-            }
+            // the list of services is a window of its own (`MenuWindow`): a click past it closes it
+            if root.menu-open && !root.panel-open: TouchArea { clicked => { root.menu-open = false; } }
 
             // uninstall confirmation: the red button wakes up after five seconds
             if root.uninstall-open: Rectangle {
@@ -2140,7 +2105,7 @@ export component MainWindow inherits Window {
                 width: min(toast-label.preferred-width + 28px, parent.width - 32px);
                 height: toast-label.preferred-height + 16px;
                 x: (parent.width - self.width) / 2;
-                y: parent.height - self.height - (root.composer-on && !root.panel-open ? composer-box.height + 12px : 16px) + (shown ? 0px : 10px);
+                y: parent.height - self.height - 12px + (shown ? 0px : 10px);
                 opacity: shown ? 1 : 0;
                 animate y, opacity { duration: 200ms; easing: ease-out; }
                 background: Theme.raised;

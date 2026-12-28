@@ -116,6 +116,14 @@ pub fn thumbnail(width: u32, height: u32, rgba: &[u8]) -> Option<(u32, u32, Vec<
     Some((t.width(), t.height(), t.into_raw()))
 }
 
+/// A picture as it is sent (base64), at most `side` pixels: shown over the question.
+pub fn small(b64: &str, side: u32) -> Option<(u32, u32, Vec<u8>)> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let t = image::load_from_memory(&bytes).ok()?.thumbnail(side, side).to_rgba8();
+    Some((t.width(), t.height(), t.into_raw()))
+}
+
 /// Opens the Windows snipping overlay and waits (up to 60 s) for an image to land in the clipboard.
 /// A newer call bumps `token`, which cancels this one.
 pub fn snip(token: &AtomicU64, my: u64) -> Option<(u32, u32, Vec<u8>)> {

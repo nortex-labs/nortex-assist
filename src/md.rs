@@ -28,10 +28,27 @@ pub struct Block {
 /// want to ask next. It is shown as buttons, never as text.
 pub const NEXT_MARK: &str = "<<<NEXT>>>";
 
+/// Before that line: "<<<PICS>>> English name | name in the language of the answer", when the thing is
+/// worth seeing. The pictures are found by `pics`.
+pub const PICS_MARK: &str = "<<<PICS>>>";
+
+/// The answer without its line about pictures, and what to look for (in English, in its own language).
+pub fn split_pics(text: &str) -> (String, Option<(String, String)>) {
+    let Some(i) = text.find(PICS_MARK) else { return (text.to_string(), None) };
+    let rest = &text[i + PICS_MARK.len()..];
+    let (line, after) = rest.find('\n').map_or((rest, ""), |j| rest.split_at(j));
+    // the next marker may follow on the same line
+    let (line, after) = line.find("<<<").map_or((line, after.to_string()), |j| (&line[..j], format!("\n{}{after}", &line[j..])));
+    let mut names = line.split('|').map(|n| n.trim().trim_matches(['"', '«', '»', '*']).to_string()).filter(|n| !n.is_empty() && n.chars().count() <= 80);
+    let en = names.next();
+    let local = names.next();
+    (format!("{}{after}", text[..i].trim_end()), en.map(|en| (en.clone(), local.unwrap_or(en))))
+}
+
 /// The answer without the suggestions line, and the suggestions (at most three, short).
 /// While the answer streams in, a half-written marker ("<<<NE") is hidden too.
 pub fn split_next(text: &str) -> (String, Vec<String>) {
-    let text = &split_sources(text).0;
+    let text = &split_pics(&split_sources(text).0).0;
     if let Some(i) = text.find(NEXT_MARK) {
         let next = text[i + NEXT_MARK.len()..]
             .lines()
@@ -46,7 +63,7 @@ pub fn split_next(text: &str) -> (String, Vec<String>) {
     }
     // a marker that is still arriving: "<", "<<<", "<<<NEX"
     let t = text.trim_end();
-    for mark in [NEXT_MARK, SOURCES_MARK, SEARCH_MARK] {
+    for mark in [NEXT_MARK, SOURCES_MARK, SEARCH_MARK, PICS_MARK] {
         for k in (1..mark.len()).rev() {
             if t.ends_with(&mark[..k]) {
                 return (t[..t.len() - k].trim_end().to_string(), Vec::new());
@@ -189,6 +206,8 @@ pub fn parse(text: &str) -> Vec<Block> {
     let mut para: Vec<String> = Vec::new();
     let mut code: Option<(String, Vec<String>)> = None;
     let mut formula: Option<Vec<String>> = None;
+    // the head of the table being read
+    let mut table: Option<Vec<String>> = None;
 
     fn flush(out: &mut Vec<Block>, para: &mut Vec<String>) {
         if !para.is_empty() {
@@ -223,6 +242,19 @@ pub fn parse(text: &str) -> Vec<Block> {
             } else {
                 lines.push(t.to_string());
             }
+            continue;
+        }
+
+        if let Some(head) = &table {
+            if t.contains('|') {
+                out.push(Block { kind: Kind::Bullet, text: table_row(head, &cells(t)), label: String::new() });
+                continue;
+            }
+            table = None;
+        }
+        if is_table_rule(t) && para.last().is_some_and(|l| l.contains('|')) {
+            table = para.pop().map(|l| cells(&l));
+            flush(&mut out, &mut para);
             continue;
         }
 
@@ -383,7 +415,67 @@ pub fn inline_markdown(s: &str, _accent: &str) -> String {
         }
         open = !open;
     }
+    breakable(&out)
+}
+
+/// `StyledText` wraps only between words: a longer one ran out of the window. From its 12th letter
+/// on it may be broken anywhere. The address of a link stays as it is.
+fn breakable(s: &str) -> String {
+    const LONG: usize = 20;
+    let mut out = String::with_capacity(s.len());
+    let mut link = false;
+    for piece in s.split_inclusive(|c: char| c.is_whitespace() || c == '-' || c == '/') {
+        let part_of_link = link;
+        if let Some(i) = piece.rfind("](") {
+            link = !piece[i..].contains(')');
+        } else if link {
+            link = !piece.contains(')');
+        }
+        if part_of_link || link || piece.contains("](") || piece.chars().count() <= LONG {
+            out.push_str(piece);
+            continue;
+        }
+        let mut prev = ' ';
+        for (i, c) in piece.chars().enumerate() {
+            if i > 12 && prev.is_alphanumeric() && c.is_alphanumeric() {
+                out.push('\u{200b}');
+            }
+            out.push(c);
+            prev = c;
+        }
+    }
     out
+}
+
+/// The cells of a line of a table ("| a | b |").
+fn cells(line: &str) -> Vec<String> {
+    line.trim().trim_start_matches('|').trim_end_matches('|').split('|').map(|c| c.trim().to_string()).collect()
+}
+
+/// The line under a table's head: "|---|:-:|".
+fn is_table_rule(line: &str) -> bool {
+    let t = line.trim();
+    t.contains('|') && t.contains("--") && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
+}
+
+/// A row of a table as a line of a list: the window is too narrow for columns.
+fn table_row(head: &[String], row: &[String]) -> String {
+    let rest: Vec<String> = row
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, c)| !c.is_empty())
+        .map(|(i, c)| match head.get(i).filter(|h| !h.is_empty() && row.len() > 2) {
+            Some(h) => format!("{}: {c}", h.replace("**", "")),
+            None => c.clone(),
+        })
+        .collect();
+    let first = row.first().map(|c| c.replace("**", "")).unwrap_or_default();
+    match (first.is_empty(), rest.is_empty()) {
+        (true, _) => rest.join("; "),
+        (_, true) => first,
+        _ => format!("**{first}** — {}", rest.join("; ")),
+    }
 }
 
 const SYMBOLS: &[(&str, &str)] = &[
@@ -592,6 +684,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_table_becomes_a_list() {
+        let b = parse("Сравнение:\n| | Первый | Второй |\n|---|:-:|---|\n| Цена | 10 | |\n| **Вес** | 1 | 2 |\nВсё.");
+        let got: Vec<(Kind, &str)> = b.iter().map(|b| (b.kind, b.text.as_str())).collect();
+        assert_eq!(got, [(Kind::Para, "Сравнение:"), (Kind::Bullet, "**Цена** — Первый: 10"), (Kind::Bullet, "**Вес** — Первый: 1; Второй: 2"), (Kind::Para, "Всё.")]);
+        assert_eq!(parse("a || b\n---").len(), 1);
+    }
+
+    #[test]
+    fn a_long_word_may_be_broken() {
+        let long = "превысокомногорассмотрительствующий";
+        assert!(inline_markdown(long, "").contains('\u{200b}'));
+        assert_eq!(inline_markdown(long, "").replace('\u{200b}', ""), long);
+        for s in ["обычные слова, достопримечательно", "[имя](https://example.com/averyveryverylongaddresswithoutbreaks)"] {
+            assert_eq!(inline_markdown(s, ""), s);
+        }
+    }
+
+    #[test]
     fn suggestions_line_becomes_buttons() {
         let (body, next) = split_next("**B) Канберра**\n\nПотому что…\n<<<NEXT>>> Объясни подробнее | «Дай похожий вопрос» | Переведи на английский | Лишнее");
         assert_eq!(body, "**B) Канберра**\n\nПотому что…");
@@ -664,5 +774,18 @@ C");
         assert_eq!(latex("\\alpha \\cdot \\pi \\le 3"), "α · π ≤ 3");
         assert_eq!(latex("e^{i\\pi} + 1 = 0"), "eⁱπ + 1 = 0".replace("ⁱπ", "^(iπ)"));
         assert_eq!(plain_inline("a **b** `c` $x^2$"), "a b c x²");
+    }
+
+    #[test]
+    fn pictures_line() {
+        let t = "Это зверёк.\n<<<PICS>>> Red panda | Красная панда\n<<<NEXT>>> Где живёт? | Что ест?";
+        assert_eq!(split_pics(t).1, Some(("Red panda".into(), "Красная панда".into())));
+        assert_eq!(split_next(t), ("Это зверёк.".into(), vec!["Где живёт?".into(), "Что ест?".into()]));
+        // on one line, after the suggestions, with one name, still arriving
+        assert_eq!(split_next("А. <<<PICS>>> Red panda <<<NEXT>>> Да?"), ("А.".into(), vec!["Да?".into()]));
+        assert_eq!(without_mark("А.\n<<<NEXT>>> Да?\n<<<PICS>>> Red panda"), "А.");
+        assert_eq!(split_pics("<<<PICS>>> Red panda").1, Some(("Red panda".into(), "Red panda".into())));
+        assert_eq!(without_mark("А.\n<<<PIC"), "А.");
+        assert_eq!(split_pics("Просто текст").1, None);
     }
 }

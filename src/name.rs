@@ -25,6 +25,8 @@ const BEFORE: [&str; 12] = ["эй", "хей", "слушай", "ну", "а", "о�
 
 /// How a word sounds, roughly: unstressed vowels, voiced and soft consonants fall together.
 fn sound(word: &str) -> String {
+    // the name "Zero" is written as a digit
+    let word = if word.trim_matches(|c: char| !c.is_alphanumeric()) == "0" { "зеро" } else { word };
     let mut w: String = word
         .to_lowercase()
         .chars()
@@ -86,6 +88,16 @@ fn limit(name: &str) -> f32 {
 /// The name at the start of the words ("эй, Минти, …" too), or `anywhere` in them: over the sound of
 /// a video the phrase does not begin with the name.
 pub fn find(text: &str, name: &str, anywhere: bool) -> Option<Hit> {
+    within(text, name, anywhere, 0.0)
+}
+
+/// Farther from the name than `find` allows ("Кира" for "Зиро"): enough only when the sound is also
+/// like the owner's recordings of it.
+pub fn near(text: &str, name: &str, anywhere: bool) -> bool {
+    within(text, name, anywhere, if limit(&sound(name)) <= 1.0 { 0.5 } else { 1.0 }).is_some()
+}
+
+fn within(text: &str, name: &str, anywhere: bool, more: f32) -> Option<Hit> {
     let want = sound(name);
     if want.is_empty() {
         return None;
@@ -103,7 +115,7 @@ pub fn find(text: &str, name: &str, anywhere: bool) -> Option<Hit> {
                 (d, used) = (two, 2);
             }
         }
-        if d <= limit(&want) && best.as_ref().map_or(true, |b| d < b.dist) {
+        if d <= limit(&want) + more && best.as_ref().map_or(true, |b| d < b.dist) {
             let rest = words[i + used..].join(" ");
             let rest = rest.trim_start_matches(|c: char| !c.is_alphanumeric()).to_string();
             best = Some(Hit { dist: d, rest });
@@ -147,6 +159,24 @@ mod tests {
     fn in_the_middle_of_a_video() {
         assert_eq!(find("и вот мы приехали Минти, пауза", "Минти", false), None);
         assert_eq!(find("и вот мы приехали Минти, пауза", "Минти", true).unwrap().rest, "пауза");
+    }
+
+    #[test]
+    fn near_the_name() {
+        // real answers of the recogniser to "Зиро" and "Зеро"
+        for t in ["Сера.", "Кира который час.", "Ира, открой Рутуб.", "Дера, включи музыку.", "0.", "Zero."] {
+            assert!(near(t, "Зиро", false), "{t}");
+        }
+        assert!(find("0, открой ютуб", "Zero", false).unwrap().strong());
+        // a sniff, and other words
+        for t in ["", "Shh.", "Ш?", "Ладно.", "Сейчас.", "Понятно.", "Сегодня хорошая погода.", "Да."] {
+            assert!(!near(t, "Зиро", false), "{t}");
+        }
+        // recording the name: another name is not taken for it
+        for t in ["Олег.", "Саша.", "Алиса.", "Привет."] {
+            assert!(!near(t, "Минти", false), "{t}");
+        }
+        assert!(near("Минти.", "Минти", false));
     }
 
     #[test]

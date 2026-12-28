@@ -268,6 +268,26 @@ fn close_others(t: &str) -> bool {
         && (words.iter().any(|w| w.starts_with("вкладк") || w.starts_with("вкладок")) || t.ends_with("кроме этой"))
 }
 
+/// "Закрой все вкладки кроме первой", "оставь только ютуб", "закрой все кроме вкладки капибара":
+/// what stays, as it was said.
+fn close_but(t: &str) -> Option<String> {
+    let after_but = ["закрой", "закрыть", "закрывай", "убери"].iter().any(|v| t.starts_with(v)).then(|| t.split_once(" кроме ")).flatten();
+    let rest = match after_but {
+        // "закрой все программы кроме хрома", "закрой все окна кроме …": not the tabs
+        Some((head, rest)) => {
+            let about_tabs = head.contains("вкладк") || head.contains("вкладок") || rest.contains("вкладк");
+            let bare = head.split(' ').skip(1).all(|w| ["все", "остальное", "остальные"].contains(&w));
+            (about_tabs || bare).then_some(rest)?
+        }
+        None => {
+            let rest = after(t, &["оставь только", "оставь одну", "оставить только"])?;
+            rest.contains("вкладк").then_some(rest)?
+        }
+    };
+    let keep = rest.split(' ').filter(|w| !["вкладки", "вкладку", "вкладка", "вкладке", "вкладок", "с", "со", "самой", "самую", "той", "ту", "где", "под", "названием", "номер", "открытой", "сайта", "сайт"].contains(w)).collect::<Vec<_>>().join(" ");
+    (!keep.is_empty()).then_some(keep)
+}
+
 /// "Ладно, закрой браузер", "так, вот, открой …": without the words a phrase is begun with while
 /// one is still thinking. The short ones go only before a pause or a verb: "о погоде" keeps its "о".
 pub fn to_the_point(text: &str) -> &str {
@@ -328,7 +348,13 @@ pub fn quick(t: &str) -> Option<Cmd> {
         return Some(Cmd::MouseCenter);
     }
     if close_others(t) {
-        return Some(Cmd::CloseOthers);
+        return Some(Cmd::CloseOthers(String::new()));
+    }
+    if let Some(keep) = close_but(t) {
+        return Some(Cmd::CloseOthers(keep));
+    }
+    if ["закрой все вкладки", "закрыть все вкладки", "закрывай все вкладки", "закрой вообще все вкладки"].contains(&t) {
+        return Some(Cmd::Close("браузер".into()));
     }
     if t.contains("осталось") && (t.contains("таймер") || t.contains("времени")) && t.split(' ').count() <= 6 {
         return Some(Cmd::TimerLeft);
@@ -847,11 +873,26 @@ mod tests {
             assert_ne!(parse(said), Some(Cmd::MouseCenter), "{said}");
         }
         for said in ["закрой остальные вкладки", "закрой все вкладки кроме этой", "закрой другие вкладки", "оставь только эту вкладку", "закрой все кроме этой"] {
-            assert_eq!(parse(said), Some(Cmd::CloseOthers), "{said}");
+            assert_eq!(parse(said), Some(Cmd::CloseOthers(String::new())), "{said}");
+        }
+        for (said, keep) in [
+            ("Закрой все вкладки, кроме первой.", "первой"),
+            ("закрой все вкладки кроме последней", "последней"),
+            ("Закрой все, кроме ютуба", "ютуба"),
+            ("закрой все вкладки, кроме вкладки капибара", "капибара"),
+            ("закрой остальные вкладки кроме первой и второй", "первой и второй"),
+            ("Закрой все вкладки, кроме Яндекс Картинки", "яндекс картинки"),
+            ("оставь только вкладку с ютубом", "ютубом"),
+        ] {
+            assert_eq!(parse_all(said), Some(vec![Cmd::CloseOthers(keep.into())]), "{said}");
+        }
+        assert!(matches!(parse("закрой все вкладки"), Some(Cmd::Close(_))));
+        for said in ["закрой все программы кроме хрома", "закрой все окна кроме этого окна"] {
+            assert!(!matches!(parse(said), Some(Cmd::CloseOthers(_))), "{said}");
         }
         // these close one tab, or the window, never the others
         for said in ["закрой только эту вкладку", "закрой вкладку", "закрой эту вкладку", "оставь остальные вкладки", "закрой все окна"] {
-            assert_ne!(parse(said), Some(Cmd::CloseOthers), "{said}");
+            assert!(!matches!(parse(said), Some(Cmd::CloseOthers(_))), "{said}");
         }
     }
 
@@ -886,7 +927,7 @@ mod tests {
         // the short "в" is easily lost
         assert_eq!(parse_all("Открой Ютуб новой вкладки."), parse_all("открой ютуб"));
         assert!(wants_new_tab("Открой Ютуб новой вкладки."));
-        assert_eq!(parse_all("закрой другие вкладки"), Some(vec![Cmd::CloseOthers]));
+        assert_eq!(parse_all("закрой другие вкладки"), Some(vec![Cmd::CloseOthers(String::new())]));
     }
 
     #[test]

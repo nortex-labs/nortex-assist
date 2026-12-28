@@ -37,20 +37,14 @@ pub struct Look {
     /// the "N" listening sign: colour, size, place (None: above the card)
     #[serde(default)]
     pub dot_color: String,
-    #[serde(default = "one")]
-    pub dot_zoom: f32,
-    #[serde(default)]
-    pub dot_place: Option<(i8, i8)>,
     /// pulled by the mouse: the top left corner on the screen, in pixels (None: as `place` says)
     #[serde(default)]
     pub card_xy: Option<(i32, i32)>,
-    #[serde(default)]
-    pub dot_xy: Option<(i32, i32)>,
 }
 
 impl Default for Look {
     fn default() -> Look {
-        Look { color: String::new(), place: bottom(), zoom: 1.0, bg: String::new(), bg_alpha: solid(), dot_color: String::new(), dot_zoom: 1.0, dot_place: None, card_xy: None, dot_xy: None }
+        Look { color: String::new(), place: bottom(), zoom: 1.0, bg: String::new(), bg_alpha: solid(), dot_color: String::new(), card_xy: None }
     }
 }
 

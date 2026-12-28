@@ -87,9 +87,6 @@ fn window(name: &str, w: &slint::Window, spots: Option<&[(i32, i32, i32, i32)]>)
 
 fn state(a: &App) -> serde_json::Value {
     let mut wins = vec![window("chat", a.ui().window(), None)];
-    if let Some(w) = &a.ear_dot {
-        wins.push(window("mascot", w.window(), None));
-    }
     if let Some(w) = &a.pill {
         wins.push(window("card", w.window(), None));
     }
@@ -105,9 +102,6 @@ fn state(a: &App) -> serde_json::Value {
     }
     if let Some(w) = &a.labels_win {
         wins.push(window("labels", w.window(), None));
-    }
-    if let Some(w) = &a.task_win {
-        wins.push(window("task", w.window(), None));
     }
     let (text, st, heard) = &a.last_card;
     serde_json::json!({

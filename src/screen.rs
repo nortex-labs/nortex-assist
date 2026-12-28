@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 /// More than this is not useful to read out or to number on the screen.
-const MAX: usize = 300;
+const MAX: usize = 600;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Elem {
@@ -345,7 +345,12 @@ unsafe fn read(h: isize) -> windows::core::Result<Vec<Elem>> {
             continue;
         }
         let name: String = name.chars().take(300).collect();
-        let on = if role == "check" || role == "item" { chosen(&el) } else { None };
+        let on = match role {
+            "check" | "item" => chosen(&el),
+            // a like: pressed in or not. The other buttons have no such state
+            "button" => el.GetCachedPropertyValue(UIA_ToggleToggleStatePropertyId).ok().and_then(|v| i32::try_from(&v).ok()).and_then(|s| [Some(false), Some(true)].get(s as usize).copied().flatten()),
+            _ => None,
+        };
         let e = Elem { name, role, x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2, w: r.right - r.left, h: r.bottom - r.top, on, more: String::new() };
         if !out.iter().any(|o| o.name == e.name && (o.x - e.x).abs() < 6 && (o.y - e.y).abs() < 6) {
             out.push(e);
@@ -391,13 +396,21 @@ pub fn tick_at(x: i32, y: i32) -> Option<(bool, bool)> {
         let inited = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let res = (|| -> windows::core::Result<Option<(bool, bool)>> {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-            let el = uia.ElementFromPoint(POINT { x, y })?;
+            let mut el = uia.ElementFromPoint(POINT { x, y })?;
+            // the picture inside a button is asked for: the button around it
+            let walker = uia.RawViewWalker()?;
+            for _ in 0..4 {
+                if role_of(el.CurrentControlType()?).is_some() {
+                    break;
+                }
+                el = walker.GetParentElement(&el)?;
+            }
             let t = el.CurrentControlType()?;
             if t == UIA_RadioButtonControlTypeId {
                 let p: IUIAutomationSelectionItemPattern = el.GetCurrentPatternAs(UIA_SelectionItemPatternId)?;
                 return Ok(Some((true, p.CurrentIsSelected()?.as_bool())));
             }
-            if t == UIA_CheckBoxControlTypeId {
+            if t == UIA_CheckBoxControlTypeId || t == UIA_ButtonControlTypeId {
                 let p: IUIAutomationTogglePattern = el.GetCurrentPatternAs(UIA_TogglePatternId)?;
                 return Ok(Some((false, p.CurrentToggleState()? == ToggleState_On)));
             }

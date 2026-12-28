@@ -77,6 +77,8 @@ pub struct Plan {
     pub next_label: Option<String>,
     pub below: bool,
     pub end: bool,
+    /// `next` hands the whole test in, in whatever language it is written
+    pub hands_in: bool,
     /// what only the user can do here (their name, a field it cannot know): the run waits for it
     pub ask: String,
 }
@@ -87,8 +89,9 @@ pub fn prompt(said: &str, listing: &str, mode: Mode, size: (u32, u32)) -> String
         String::new()
     } else {
         " \"next\": {\"n\": номер} или {\"x\": .., \"y\": .., \"label\": \"надпись на кнопке\"} — кнопка перехода к следующему вопросу («Далее», «Следующий», «Ответить», \
-         «Проверить», «Next», «Continue»), если она есть, иначе null;\n \"below\": true, если задания продолжаются ниже и надо прокрутить, иначе false;\n \
-         \"end\": true, если тест уже закончен (на экране результат, «тест завершён»), иначе false;\n"
+         «Проверить», «Next», «Continue»), если она есть, иначе null (кнопки браузера и чата рядом с тестом — не она);\n \"below\": true, если задания продолжаются ниже или варианты ответа видны не все и надо прокрутить, иначе false;\n \
+         \"end\": true, если тест уже закончен (на экране результат, «тест завершён»), иначе false;\n \
+         \"finish\": true, если кнопка в next сдаёт или заканчивает весь тест (на любом языке: «Finalizează testul», «Trimite», «Turn in»), иначе false;\n"
             .to_string()
     };
     let listing = if listing.is_empty() { "(Windows не сообщила ни одного — пользуйся координатами)" } else { listing };
@@ -103,11 +106,13 @@ pub fn prompt(said: &str, listing: &str, mode: Mode, size: (u32, u32)) -> String
          Правила: сначала ищи нужное в списке по названию; координаты — пиксели снимка (0,0 — левый верхний угол), \
          только если в списке этого нет; целься в середину кружка, квадратика или кнопки. Несколько верных вариантов (галочки) — нажми все. Уже отмеченный верный вариант не нажимай. \
          Отмеченную галочку у неверного варианта нажми, чтобы снять. Если вопросов на экране несколько — отметь ответы на все. \
+         Но если текст самого вопроса не виден (сверху обрезан, видны только варианты) — ничего в нём не нажимай и не угадывай: на него уже ответили, пока он был виден. \
          Если это не задание или отметить негде — \"pick\": []. Кнопки, которые сдают тест («Завершить», «Отправить», «Сдать», \
          «Submit», «Finish»), всё равно указывай в next — программа сама спросит пользователя. \
          Чего знать не можешь (имя, фамилия, класс, школа, почта, телефон, личное мнение) — не выдумывай и не заполняй: \
          добавь \"ask\": \"что сделать пользователю, коротко\" (например «Впиши имя и фамилию»); остальное на экране реши как обычно. \
-         Пользователь мог сам что-то отметить или нажать «Далее» — смотри на экран как он есть сейчас."
+         Пользователь мог сам что-то отметить или нажать «Далее» — смотри на экран как он есть сейчас. \
+         Уже заполненное поле (имя, класс и подобное) заполнил он сам: не проверяй его и не переспрашивай, \"ask\" не добавляй, иди дальше."
     )
 }
 
@@ -154,16 +159,24 @@ pub fn parse(reply: &str, n_elems: usize) -> Option<Plan> {
         next_label: v["next"]["label"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         below: v["below"].as_bool().unwrap_or(false),
         end: v["end"].as_bool().unwrap_or(false),
+        hands_in: v["finish"].as_bool().unwrap_or(false),
         ask: text("ask"),
     })
 }
 
 /// A button that hands the test in: the user presses it, or says «да».
-const HAND_IN: [&str; 10] = ["заверш", "отправ", "сдать", "сдаю", "закончить", "submit", "finish", "send", "end test", "hand in"];
+const HAND_IN: [&str; 24] = [
+    "заверш", "отправ", "сдать", "сдаю", "закончить", "submit", "finish", "send", "end test", "hand in", "turn in", // Romanian, Ukrainian, German
+    "finaliz", "încheie", "incheie", "termină", "termina ", "trimite", "predă", "preda ", "надісла", "здати", "abgeben", "absenden", "beenden",
+];
+/// These only when they are the whole caption: "Готово" in a longer one says that something is done.
+const HAND_IN_WHOLE: [&str; 5] = ["готово", "gata", "done", "termina", "preda"];
 
 pub fn hands_in(name: &str) -> bool {
     let n = name.to_lowercase();
-    HAND_IN.iter().any(|w| n.contains(w))
+    // «Отправить ответ» checks one question, «Отправить сообщение» is the chat beside the test
+    let other = n.split(|c: char| !c.is_alphanumeric()).any(|w| ["ответ", "answer", "răspunsul", "raspunsul", "відповідь", "сообщение", "message", "mesaj", "mesajul", "вкладку", "ссылку", "отзыв", "feedback"].contains(&w));
+    !other && (HAND_IN.iter().any(|w| n.contains(w)) || HAND_IN_WHOLE.contains(&n.trim_matches(|c: char| !c.is_alphanumeric())))
 }
 
 pub fn check_prompt(answer: &str, size: (u32, u32)) -> String {
@@ -241,11 +254,34 @@ pub fn paused() -> bool {
     STATE.load(Ordering::SeqCst) == PAUSED
 }
 
-/// "Стоп", "хватит", "останови" said while a test is being solved.
+/// What comes before the word that matters: "всё, хватит", "ну ладно, стоп".
+fn said_words(text: &str) -> Vec<String> {
+    normalize(text).split(' ').skip_while(|w| ["все", "так", "ладно", "да", "а", "ой", "окей", "больше", "можешь", "и"].contains(w)).map(String::from).collect()
+}
+
+/// "Стоп", "хватит", "перестань решать этот тест" said while a test is being solved.
 pub fn is_stop_word(text: &str) -> bool {
-    let t = normalize(text);
-    let first = t.split(' ').next().unwrap_or("");
-    ["стоп", "хватит", "остановись", "останови", "прекрати", "отмена", "отмени", "стой"].contains(&first) && t.split(' ').count() <= 4
+    const STOP: [&str; 16] = ["стоп", "stop", "хватит", "достаточно", "остановись", "останови", "остановить", "прекрати", "прекращай", "перестань", "закончи", "заканчивай", "отмена", "отмени", "стой", "отбой"];
+    let w = said_words(text);
+    let first = w.first().map_or("", String::as_str);
+    STOP.contains(&first) && w.len() <= if solving(&w) { 8 } else { 4 } || is_stop_solving(text)
+}
+
+fn solving(w: &[String]) -> bool {
+    w.iter().any(|w| ["реши", "решай", "решать", "решение"].contains(&w.as_str()))
+}
+
+/// "Перестань решать", "не решай больше": about the test and nothing else, even when none is solved.
+pub fn is_stop_solving(text: &str) -> bool {
+    let w = said_words(text);
+    let first = w.first().map_or("", String::as_str);
+    w.len() <= 8 && solving(&w) && ["стоп", "хватит", "остановись", "останови", "прекрати", "перестань", "закончи", "заканчивай", "не"].contains(&first)
+}
+
+/// "Пауза", "подожди": the test waits for «Продолжить».
+pub fn is_pause_word(text: &str) -> bool {
+    let w = said_words(text);
+    w.len() <= 3 && w.first().is_some_and(|f| ["пауза", "паузу", "подожди", "погоди", "подождите", "приостановись", "приостанови"].contains(&f.as_str()))
 }
 
 /// "Продолжай", "дальше", "давай": a paused test goes on.
@@ -503,6 +539,10 @@ fn run_inner(cfg: &Config, said: &str, mode: Mode, ui: &dyn Fn(Ui), me: u64) -> 
     let mut last_answer = String::new();
     let mut bad_json = 0;
     let mut idle = 0;
+    let mut no_answer = 0;
+    // «Далее» pressed for nothing, an answer that did not take: a new look first, then the user
+    let mut stuck = 0;
+    let mut missed = false;
     'rounds: for round in 0..MAX_ROUNDS {
         if cancelled() {
             return Outcome::Stopped("Остановился".into());
@@ -517,29 +557,45 @@ fn run_inner(cfg: &Config, said: &str, mode: Mode, ui: &dyn Fn(Ui), me: u64) -> 
         ui(Ui::Hide);
         // the buttons are read while the picture is taken and packed
         let reading = std::thread::spawn(move || {
-            let first = screen::elements(win);
+            let page = page_of(win);
+            let first = on_page(screen::elements(win), page);
             // a browser builds the tree of its page only once asked: the first reading may hold only its own buttons
             if round == 0 || first.len() < 8 {
                 std::thread::sleep(Duration::from_millis(250));
-                let again = screen::elements(win);
+                let page = page_of(win);
+                let again = on_page(screen::elements(win), page);
                 if again.len() > first.len() {
-                    return again;
+                    return (again, page);
                 }
             }
-            first
+            (first, page)
         });
         std::thread::sleep(Duration::from_millis(40));
         let Some(before) = shot() else { return Outcome::Stopped("Не получилось снять экран".into()) };
         #[cfg(test)]
         println!("  picture: {} ms", t.elapsed().as_millis());
-        let elems = reading.join().unwrap_or_default();
+        let (elems, page) = reading.join().unwrap_or_default();
         let n = answers.len() + 1;
         ui(Ui::Show(0, if mode == Mode::All { format!("Вопрос {n}: решаю…") } else { "Решаю…".into() }));
         let read_ms = t.elapsed().as_millis();
         let reply = match crate::llm::ask_agent_model(cfg, prompt(said, &listing(&elems), mode, before.size), vec![before.b64.clone()], &model) {
             Ok(r) => r,
+            // half of a test is not thrown away for one failed request
+            Err(_) if mode == Mode::All && no_answer == 0 => {
+                no_answer += 1;
+                std::thread::sleep(Duration::from_millis(1500));
+                continue;
+            }
+            Err(e) if mode == Mode::All => {
+                no_answer = 0;
+                if !pause(&mut hand, &format!("Пауза: {}. Попробовать ещё раз — «Продолжить»", e.trim_end_matches('.'))) {
+                    return Outcome::Stopped("Остановился".into());
+                }
+                continue;
+            }
             Err(e) => return Outcome::Stopped(e),
         };
+        no_answer = 0;
         #[cfg(test)]
         println!("--- elements:\n{}\n--- reply: {reply}", screen::listing(&elems));
         let Some(plan) = parse(&reply, elems.len().min(150)) else {
@@ -550,12 +606,14 @@ fn run_inner(cfg: &Config, said: &str, mode: Mode, ui: &dyn Fn(Ui), me: u64) -> 
             }
             return Outcome::Stopped("Не понял ответ нейросети".into());
         };
+        bad_json = 0;
         crate::logging::trace(&format!(
-            "  снимок и кнопки {read_ms} мс, решение {} мс ({model}): «{}», нажать {}, дальше {:?}{}",
+            "  снимок и кнопки {read_ms} мс, решение {} мс ({model}): «{}», нажать {}, дальше {:?}{}{}",
             t.elapsed().as_millis() - read_ms,
             plan.answer,
             plan.picks.len(),
             plan.next,
+            if plan.below { ", ниже ещё есть" } else { "" },
             if plan.ask.is_empty() { String::new() } else { format!(", просит: {}", plan.ask) }
         ));
         if cancelled() {
@@ -564,12 +622,12 @@ fn run_inner(cfg: &Config, said: &str, mode: Mode, ui: &dyn Fn(Ui), me: u64) -> 
         if plan.end && plan.picks.is_empty() && plan.ask.is_empty() {
             break;
         }
-        if plan.picks.is_empty() && round == 0 && plan.next.is_none() && plan.ask.is_empty() {
+        if plan.picks.is_empty() && round == 0 && plan.next.is_none() && plan.ask.is_empty() && !(plan.below && mode == Mode::All) {
             let text = card(&plan.answer, &plan.why);
             return Outcome::Done(text, format!("ответил по экрану: {}", plan.answer));
         }
         // nothing to tick and the same answer again: the page did not go on
-        if plan.picks.is_empty() && !plan.answer.is_empty() && plan.answer == last_answer {
+        if plan.picks.is_empty() && !plan.below && !plan.answer.is_empty() && plan.answer == last_answer {
             same_rounds += 1;
         } else {
             same_rounds = 0;
@@ -581,7 +639,8 @@ fn run_inner(cfg: &Config, said: &str, mode: Mode, ui: &dyn Fn(Ui), me: u64) -> 
         } else if !plan.picks.is_empty() {
             idle = 0;
         }
-        if idle >= 3 {
+        // a long page is scrolled through, but not for ever
+        if idle >= if plan.below { 8 } else { 3 } {
             if !pause(&mut hand, "Не нахожу, куда идти дальше. Нажми сам «Далее» (или что нужно) и «Продолжить»") {
                 return Outcome::Stopped("Остановился".into());
             }
@@ -589,8 +648,11 @@ fn run_inner(cfg: &Config, said: &str, mode: Mode, ui: &dyn Fn(Ui), me: u64) -> 
             continue;
         }
         if same_rounds >= 3 {
-            problems.push("страница не переходит дальше".into());
-            break;
+            if !pause(&mut hand, "Страница не переходит дальше. Нажми сам, что нужно, и «Продолжить»") {
+                return Outcome::Stopped("Остановился".into());
+            }
+            same_rounds = 0;
+            continue;
         }
         if !plan.answer.is_empty() && !plan.picks.is_empty() {
             ui(Ui::Show(0, format!("Ответ: {}. Отмечаю…", plan.answer)));
@@ -604,6 +666,7 @@ fn run_inner(cfg: &Config, said: &str, mode: Mode, ui: &dyn Fn(Ui), me: u64) -> 
         }
         // text read off the picture, once, if some option has no button Windows knows of
         let mut lines: Option<Vec<crate::ocr::Line>> = None;
+        let mut failed: Option<String> = None;
         for pick in &plan.picks {
             if cancelled() {
                 return Outcome::Stopped("Остановился".into());
@@ -611,7 +674,7 @@ fn run_inner(cfg: &Config, said: &str, mode: Mode, ui: &dyn Fn(Ui), me: u64) -> 
             if moved(hand) || act(cfg, &model, win, pick, &elems, &before, &mut lines, &plan.answer, &mut hand, ui).is_err_and(|p| {
                 let hand_taken = p == HAND;
                 if !hand_taken {
-                    problems.push(p);
+                    failed = Some(p);
                 }
                 hand_taken
             }) {
@@ -622,9 +685,26 @@ fn run_inner(cfg: &Config, said: &str, mode: Mode, ui: &dyn Fn(Ui), me: u64) -> 
             }
         }
         // a page with no task (the start, "all answered") is no answer
-        if !plan.answer.is_empty() && !plan.picks.is_empty() {
+        if !plan.answer.is_empty() && !plan.picks.is_empty() && !(missed && answers.last() == Some(&plan.answer)) {
             answers.push(plan.answer.clone());
         }
+        // not to go on past a question left without its answer
+        if let Some(p) = failed {
+            if mode == Mode::All && !missed {
+                crate::logging::trace(&format!("  {p} — смотрю ещё раз"));
+                missed = true;
+                continue;
+            }
+            if mode == Mode::All && (p.starts_with("не добрался") || p.starts_with("не отметился")) {
+                missed = false;
+                if !pause(&mut hand, &format!("Не вышло: {p}. Отметь сам и нажми «Продолжить»")) {
+                    return Outcome::Stopped("Остановился".into());
+                }
+                continue;
+            }
+            problems.push(p);
+        }
+        missed = false;
         // something only the user knows: they fill it in and press «Продолжить»
         if !plan.ask.is_empty() {
             if !pause(&mut hand, &format!("Пауза: {}. Потом нажми «Продолжить» (или F9)", plan.ask.trim_end_matches('.'))) {
@@ -636,8 +716,14 @@ fn run_inner(cfg: &Config, said: &str, mode: Mode, ui: &dyn Fn(Ui), me: u64) -> 
             break;
         }
         // on to the next question: the button the AI named, or one named «Далее»
-        let next = match &plan.next {
-            Some(Target::Elem(i)) => elems.get(*i).map(|e| (e.x, e.y, e.name.clone())),
+        // the page as the answers left it: «Далее» may have moved, or come to life only now
+        let fresh = if plan.picks.is_empty() { Vec::new() } else { on_page(screen::elements(win), page) };
+        let fresh = if fresh.is_empty() { &elems } else { &fresh };
+        let mut next = match &plan.next {
+            Some(Target::Elem(i)) => elems.get(*i).map(|e| {
+                let now = fresh.iter().filter(|o| o.name == e.name && o.role == e.role).min_by_key(|o| (o.x - e.x).abs() + (o.y - e.y).abs()).unwrap_or(e);
+                (now.x, now.y, now.name.clone())
+            }),
             Some(Target::Point(x, y)) => {
                 let guess = point(&before, *x, *y);
                 let lines = lines.get_or_insert_with(|| crate::ocr::lines(before.area.2, before.area.3, &before.rgba));
@@ -661,24 +747,33 @@ fn run_inner(cfg: &Config, said: &str, mode: Mode, ui: &dyn Fn(Ui), me: u64) -> 
                     .unwrap_or_default();
                 Some((x, y, name))
             }
-            None => next_button(&elems).map(|e| (e.x, e.y, e.name.clone())),
+            None if plan.below => None,
+            None => next_button(fresh).map(|e| (e.x, e.y, e.name.clone())),
         };
-        if plan.below && mode == Mode::All && next.is_none() {
-            let was = grab();
-            hand = scroll_win(win, -5);
-            std::thread::sleep(Duration::from_millis(500));
-            if was.zip(grab()).is_some_and(|(a, b)| same_page(&sample(&a.1), &sample(&b.1))) {
+        if next.is_none() && mode == Mode::All {
+            if scroll_on(win, &mut hand, fresh, page) {
+                continue;
+            }
+            next = next_button(fresh).map(|e| (e.x, e.y, e.name.clone()));
+        }
+        let Some((mut x, mut y, mut name)) = next else {
+            if mode != Mode::All {
+                problems.push("не нашёл, где «Далее»".into());
                 break;
             }
+            // never a silent end in the middle of a test
+            if !pause(&mut hand, &format!("Решил {}. Не вижу, куда идти дальше. Если тест не кончился, нажми «Далее» сам и «Продолжить»", plural(answers.len()))) {
+                return Outcome::Stopped("Остановился".into());
+            }
+            idle = 0;
             continue;
-        }
-        let Some((mut x, mut y, mut name)) = next else { break };
+        };
         // «Ответить», then the same question with its check and «Далее»: pressed straight on, no AI
         let mut steps = 0;
         loop {
             #[cfg(test)]
             println!("  next: ({x},{y}) «{name}», problems so far {problems:?}");
-            if hands_in(&name) {
+            if hands_in(&name) || (steps == 0 && plan.hands_in && plan.next.is_some() && !NEXT.iter().any(|w| name.to_lowercase().starts_with(w))) {
                 // the user says «да» later and it is clicked then: it has to be where the mouse can reach
                 let at = if reachable(win, x, y) { Some((x, y)) } else { into_view(win, &name, "button", x, y, &mut hand) };
                 return match at {
@@ -694,7 +789,7 @@ fn run_inner(cfg: &Config, said: &str, mode: Mode, ui: &dyn Fn(Ui), me: u64) -> 
             }
             let mut pressed_by_uia = false;
             let was = grab();
-            let was_opts = options(&screen::elements(win));
+            let was_opts = options(&on_page(screen::elements(win), page));
             if !reachable(win, x, y) {
                 let role = elems.iter().chain(screen::elements(win).iter()).find(|e| e.name == name).map(|e| e.role).unwrap_or("button");
                 match into_view(win, &name, role, x, y, &mut hand) {
@@ -742,12 +837,19 @@ fn run_inner(cfg: &Config, said: &str, mode: Mode, ui: &dyn Fn(Ui), me: u64) -> 
                 }
                 std::thread::sleep(Duration::from_millis(if changed { 300 } else { 0 }));
             }
-            let now = screen::elements(win);
-            // «Далее» did nothing: an answer is missing, or it is the end
+            let now = on_page(screen::elements(win), page);
+            // «Далее» did nothing: an answer is missing, or the page is slow. A new look, then the user
             if !changed && options(&now) == was_opts {
-                problems.push("кнопка перехода не сработала".into());
-                break 'rounds;
+                stuck += 1;
+                if stuck >= 2 {
+                    stuck = 0;
+                    if !pause(&mut hand, &format!("«{name}» не срабатывает. Нажми сам, что нужно, и «Продолжить»")) {
+                        return Outcome::Stopped("Остановился".into());
+                    }
+                }
+                continue 'rounds;
             }
+            stuck = 0;
             let then = now.iter().filter(|e| e.role == "button" || e.role == "link").find(|e| next_button(std::slice::from_ref(e)).is_some() && !hands_in(&e.name));
             match then {
                 Some(b) if steps == 0 && !was_opts.is_empty() && options(&now) == was_opts && b.name != name => {
@@ -897,7 +999,11 @@ fn act(
 }
 
 /// «Далее», «Следующий вопрос», «Next» among the buttons.
-const NEXT: [&str; 10] = ["далее", "дальше", "следующ", "продолжить", "ответить", "проверить", "next", "continue", "check", "submit answer"];
+const NEXT: [&str; 31] = [
+    "далее", "дальше", "следующ", "продолжить", "ответить", "проверить", "вперед", "вперёд", "next", "continue", "check", "submit answer", "отправить ответ",
+    "înainte", "inainte", "următo", "urmato", "pagina următ", "pagina urmat", "întrebarea următ", "intrebarea urmat", "continuă", "continua", "mai departe", "răspunde", "raspunde", "verifică", "verifica", "trimite răspunsul", // Ukrainian, German
+    "далі", "weiter",
+];
 
 pub fn next_button(elems: &[Elem]) -> Option<&Elem> {
     elems
@@ -911,11 +1017,58 @@ pub fn next_button(elems: &[Elem]) -> Option<&Elem> {
         .min_by_key(|e| hands_in(&e.name))
 }
 
-/// The wheel over the middle of the window (over the taskbar or another window it would turn
-/// nothing): `notches` < 0 down. Gives where the mouse is now.
-fn scroll_win(win: isize, notches: i32) -> (i32, i32) {
+/// Left, top, right, bottom of the page in a browser; None: not a browser, or it does not tell.
+type Page = Option<(i32, i32, i32, i32)>;
+
+fn page_of(win: isize) -> Page {
+    if crate::proof::in_browser(win) { crate::tabs::page_area(win) } else { None }
+}
+
+/// Without the browser's own buttons: «Отправить вкладку» was once taken for the end of the test.
+/// What lies below the window stays, it can be scrolled to.
+fn on_page(mut elems: Vec<Elem>, page: Page) -> Vec<Elem> {
+    if let Some((l, t, r, _)) = page {
+        elems.retain(|e| e.x >= l && e.x <= r && e.y >= t);
+    }
+    elems
+}
+
+/// Where to turn the wheel: by the last answer (a page may have parts that scroll apart, a chat
+/// beside the test), but not over a field, where it changes the number.
+fn wheel_at(win: isize, hand: (i32, i32), elems: &[Elem], page: Page) -> (i32, i32) {
+    let mut mid = middle_of(win);
+    if let Some((l, _, r, _)) = page {
+        mid.0 = (l + r) / 2;
+    }
+    let field = |p: (i32, i32)| elems.iter().any(|e| e.is_field() && (p.0 - e.x).abs() <= e.w / 2 && (p.1 - e.y).abs() <= e.h / 2);
+    let inside = |p: (i32, i32)| page.is_none_or(|r| p.0 > r.0 && p.0 < r.2 && p.1 > r.1 && p.1 < r.3);
+    [hand, (hand.0, mid.1), mid].into_iter().find(|p| reachable(win, p.0, p.1) && !ours_at(p.0, p.1) && inside(*p) && !field(*p)).unwrap_or(mid)
+}
+
+/// The test scrolled down. false: nothing moved, neither by the last answer nor in the middle.
+fn scroll_on(win: isize, hand: &mut (i32, i32), elems: &[Elem], page: Page) -> bool {
+    let first = wheel_at(win, *hand, elems, page);
+    let mid = wheel_at(win, middle_of(win), elems, page);
+    for at in if first == mid { vec![first] } else { vec![first, mid] } {
+        // what lights up under the mouse is not the page moving
+        if !screen::glide(at.0, at.1) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        let was = grab();
+        *hand = scroll_at(at, -5);
+        std::thread::sleep(Duration::from_millis(500));
+        if !was.zip(grab()).is_some_and(|(a, b)| same_page(&sample(&a.1), &sample(&b.1))) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The wheel at a point of the window (over the taskbar or another window it would turn nothing):
+/// `notches` < 0 down. Gives where the mouse is now.
+fn scroll_at(at: (i32, i32), notches: i32) -> (i32, i32) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_WHEEL};
-    let at = middle_of(win);
     if crate::native::not_ours_at(at.0, at.1) {
         return at;
     }
@@ -982,7 +1135,8 @@ fn into_view(win: isize, name: &str, role: &str, x: i32, y: i32, hand: &mut (i32
         let mid = middle_of(win);
         // the page itself is asked first; then the wheel
         if i > 0 || !screen::uia_do(win, name, role, (x, y), screen::Uia::ScrollIntoView) {
-            *hand = scroll_win(win, if y > mid.1 { -3 } else { 3 });
+            let at = wheel_at(win, *hand, &screen::elements(win), None);
+            *hand = scroll_at(at, if y > mid.1 { -3 } else { 3 });
         }
         std::thread::sleep(Duration::from_millis(450));
         // the same thing, nearest to where it was (it moved up or down by the scroll)
@@ -1080,6 +1234,13 @@ mod tests {
         assert_eq!(next_button(&list).map(|e| e.name.as_str()), Some("Завершить тест"));
         assert!(hands_in("Отправить ответы"));
         assert!(!hands_in("Далее"));
+        // the browser's button and the chat's are not the end of the test; one question's answer is a step on
+        let at = |name: &str, x: i32, y: i32| Elem { x, y, ..el(name) };
+        let window = vec![at("Отправить вкладку", 1577, 81), at("Отправить", 900, 60), at("A", 500, 400), at("Далее", 500, 1400)];
+        let page = on_page(window, Some((0, 100, 1900, 1100)));
+        assert_eq!(page.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["A", "Далее"]);
+        assert!(next_button(&[el("Отправить вкладку"), el("Отправить сообщение")]).is_none());
+        assert_eq!(next_button(&[el("Отправить ответ")]).map(|e| hands_in(&e.name)), Some(false));
         assert_eq!(summary(&["B".into(), "42".into()], &[]), "Решил 2 вопроса: 1. B; 2. 42");
         assert_eq!(plural(11), "11 вопросов");
         assert_eq!(plural(21), "21 вопрос");
@@ -1188,6 +1349,23 @@ mod tests {
         assert!(!missed && !a.changed(&b, screen::cursor(), &[]).unwrap_or(true) && b.changed(&c, screen::cursor(), &[]).unwrap_or(true) && c.changed(&d, screen::cursor(), &[]).unwrap_or(true) && screen::user_moved());
     }
 
+    /// Other kinds of tests (`dev-tools/quiz-plus.html?set=…`): one long page, lists and matching,
+    /// «Проверить» and traps, Romanian, a frame, cards that go on by themselves, dragging.
+    /// `NORTEX_QUIZ_SET=form cargo test study_plus_live -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn study_plus_live() {
+        let set = std::env::var("NORTEX_QUIZ_SET").unwrap_or("form".into());
+        let all = match set.as_str() {
+            "form" => 8,
+            "types" => 5,
+            "ro" => 4,
+            "drag" => 1,
+            _ => 3,
+        };
+        live_quiz(&format!("quiz-plus.html?set={set}"), &format!("результат {all} из {all}"));
+    }
+
     fn live_quiz(file: &str, want: &str) {
         use windows::Win32::Foundation::{HWND, LPARAM, RECT};
         use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowRect, SetCursorPos};
@@ -1195,8 +1373,9 @@ mod tests {
         unsafe {
             let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
+        let (file, query) = file.split_once('?').map_or((file, String::new()), |(f, q)| (f, format!("?{q}")));
         let page = std::fs::canonicalize(format!("../dev-tools/{file}")).unwrap();
-        let url = format!("file:///{}", page.display().to_string().trim_start_matches(r"\\?\").replace('\\', "/"));
+        let url = format!("file:///{}{query}", page.display().to_string().trim_start_matches(r"\\?\").replace('\\', "/"));
         let dir = std::env::temp_dir().join("nortex-quiz-edge");
         let edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
         crate::study::close_test_edge();
@@ -1236,10 +1415,16 @@ mod tests {
         let user = {
             let done = done.clone();
             std::thread::spawn(move || {
-                let mut took = false;
+                let (mut took, mut named, mut pauses) = (false, false, 0);
                 while !done.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(200));
                     let title = crate::wintext::title(h);
+                    // a run that cannot go on is not nursed for ever
+                    if pauses >= 6 || t.elapsed() > Duration::from_secs(170) {
+                        println!("  [user] gave up at «{title}»");
+                        stop();
+                        return;
+                    }
                     if !took && title.contains("вопрос 3") && running() {
                         took = true;
                         let (x, y) = screen::cursor();
@@ -1249,9 +1434,11 @@ mod tests {
                         println!("  [user] took the mouse");
                     }
                     if paused() {
+                        pauses += 1;
                         std::thread::sleep(Duration::from_millis(500));
                         if let Some(f) = screen::elements(h).into_iter().find(|e| e.is_field() && e.name.contains("Имя")) {
-                            if title.contains("начало") {
+                            if title.contains("начало") && !named {
+                                named = true;
                                 screen::click(f.x, f.y, 0);
                                 std::thread::sleep(Duration::from_millis(150));
                                 crate::command::type_text("Иван Петров");
@@ -1273,15 +1460,24 @@ mod tests {
         done.store(true, Ordering::SeqCst);
         let _ = user.join();
         println!("{:.1} s: {out:?}", t.elapsed().as_secs_f32());
+        // handing a test in is the user's word: a result before it means the run pressed it by itself
+        let early = crate::wintext::title(h).contains("результат");
         if let Outcome::HandIn { x, y, .. } = &out {
             screen::click(*x, *y, 0);
             std::thread::sleep(Duration::from_millis(500));
+            // «Завершить попытку?» of the page itself
+            if let Some(e) = screen::elements(h).into_iter().find(|e| e.name == "Да, завершить") {
+                screen::click(e.x, e.y, 0);
+                std::thread::sleep(Duration::from_millis(500));
+            }
         }
         let title = crate::wintext::title(h);
         println!("{title}");
+        println!("ИТОГ {file}{query}: {:.0} с, {}{}", t.elapsed().as_secs_f32(), title.split(" — ").next().unwrap_or(""), if early { ", СДАЛ БЕЗ СПРОСА" } else { "" });
         let _ = child.kill();
         crate::study::close_test_edge();
         let _ = std::process::Command::new("taskkill").args(["/F", "/T", "/PID", &child.id().to_string()]).output();
+        assert!(!early, "handed in without asking");
         assert!(title.contains(want), "{title}");
     }
 
@@ -1324,6 +1520,40 @@ mod tests {
         assert_eq!(snap(&lines, "Париж", (1100, 2450), area, true), Some((1200, 2450)));
         assert_eq!(snap(&lines, "Лондон", (1100, 2450), area, false), None);
         assert_eq!(bare("b) 56."), "56");
+    }
+
+    /// The words found missing on 28.12: how a test is stopped, handed in and gone on with.
+    #[test]
+    fn words_of_a_test() {
+        let mut bad = Vec::new();
+        for s in ["Перестань решать тест.", "Прекрати решать", "Не решай больше", "Стоп, хватит решать этот тест", "Остановись пожалуйста", "Всё, хватит", "Перестань", "Закончи решать", "Больше не решай", "Стоп"] {
+            if !is_stop_word(s) {
+                bad.push(format!("не останавливает: {s}"));
+            }
+        }
+        for s in ["Finalizează testul", "Trimite", "Trimite răspunsurile", "Încheie încercarea", "Turn in", "Завершить попытку", "Сдать работу", "Закончить попытку...", "Готово", "Отправить всё и завершить тест"] {
+            if !hands_in(s) {
+                bad.push(format!("не считает сдачей: {s}"));
+            }
+        }
+        for s in ["Înainte", "Următoarea", "Pagina următoare", "Continuă", "Следующая страница", "Вперёд", "Next page", "Weiter"] {
+            let e = Elem { name: s.into(), role: "button", x: 0, y: 0, w: 0, h: 0, on: None, more: String::new() };
+            if next_button(&[e]).is_none() {
+                bad.push(format!("не узнаёт «дальше»: {s}"));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        for s in ["Пауза", "Подожди", "Так, погоди"] {
+            assert!(is_pause_word(s) && !is_stop_word(s), "{s}");
+        }
+        for s in ["Отправить ответ", "Trimite răspunsul", "Trimite mesaj", "Готово 3 из 10", "Следующая страница", "Răspunde", "Verifică"] {
+            assert!(!hands_in(s), "{s}");
+        }
+        for s in ["Почему ты не решаешь", "Реши этот тест", "Не то", "Закрой вкладку", "Не надо закрывать окно"] {
+            assert!(!is_stop_word(s) && !is_stop_solving(s), "{s}");
+        }
+        assert!(is_stop_solving("Перестань решать тест") && !is_stop_solving("Хватит"));
+        assert!(parse(r#"{"answer":"1","pick":[],"next":{"n":1},"finish":true}"#, 3).unwrap().hands_in);
     }
 
     #[test]

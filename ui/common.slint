@@ -7,16 +7,20 @@ export struct HistItem { title: string, sub: string, when: string, kind: int, ra
 // a service in the list under the chat's header: its name, what it is, whether it can answer now
 export struct ModelRow { index: int, name: string, sub: string, ready: bool }
 // one piece of an answer: kind 0 paragraph, 1 heading, 2 bullet, 3 numbered, 4 quote, 5 code, 6 formula,
-// 7 the answer itself (the first paragraph, highlighted)
+// 7 the answer itself (the first paragraph, highlighted), 8 the line between it and the rest
 export struct BlockItem { kind: int, text: string, rich: styled-text, label: string }
 export struct FileItem { name: string, info: string, folder: bool }
 // One question and its answer in the dialog. `open` false: folded to one line (older turns).
 // `action`: a button under an error ("gemini-key", "mic", "settings"), `action-text` its caption.
 // a web page an answer was taken from
 export struct SourceItem { title: string, site: string, url: string }
+// a picture under the answer; `url`: the page it comes from
+export struct PicItem { title: string, url: string, img: image }
+
 export struct FeedItem {
     q: string,
-    shots: int,
+    // the pictures sent with it
+    shots: [ThumbItem],
     // names of the files sent with the question
     files: string,
     blocks: [BlockItem],
@@ -33,10 +37,9 @@ export struct FeedItem {
     web: bool,
     sources: [SourceItem],
     sources-open: bool,
-    // there is an explanation after the answer itself, folded under "Подробнее" (opened: in `blocks`;
-    // a nested layout would get a wrong height)
-    more: bool,
-    more-open: bool,
+    // pictures of what the answer is about, and the search for more of them ("": no pictures here)
+    pics: [PicItem],
+    pics-more: string,
     // 1 liked, -1 not
     rate: int,
     // just asked: it pops in (a redraw of the dialog must not repeat that)
@@ -1020,6 +1023,9 @@ export component AnswerBlock inherits VerticalLayout {
     in property <BlockItem> b;
     in property <float> scale: 1.0;
     in property <bool> first: false;
+    // how wide the text may be: inside a row a wrapped text does not tell the layout its height,
+    // unless its width is known (the bubble came out shorter than the text)
+    in property <length> room;
     callback copy-code(string);
     padding-top: root.b.kind == 1 && !root.first ? 6px : 0px;
 
@@ -1032,7 +1038,11 @@ export component AnswerBlock inherits VerticalLayout {
     if root.b.kind == 7: StyledText {
         text: root.b.rich;
         default-color: Theme.fg;
-        default-font-size: 15px * root.scale;
+        default-font-size: 16px * root.scale;
+    }
+    if root.b.kind == 8: Rectangle {
+        height: 9px;
+        Rectangle { y: 4px; height: 1px; background: Theme.line-strong; }
     }
     if root.b.kind == 1: Text {
         text: root.b.text;
@@ -1059,6 +1069,8 @@ export component AnswerBlock inherits VerticalLayout {
             text: root.b.rich;
             default-color: Theme.fg;
             default-font-size: 14px * root.scale;
+            width: min(self.preferred-width + 1px, root.room - 20px);
+            height: self.preferred-height;
         }
     }
     if root.b.kind == 3: HorizontalLayout {
@@ -1076,6 +1088,8 @@ export component AnswerBlock inherits VerticalLayout {
             text: root.b.rich;
             default-color: Theme.fg;
             default-font-size: 14px * root.scale;
+            width: min(self.preferred-width + 1px, root.room - 6px - 22px * root.scale);
+            height: self.preferred-height;
         }
     }
     if root.b.kind == 4: HorizontalLayout {
@@ -1086,6 +1100,8 @@ export component AnswerBlock inherits VerticalLayout {
             text: root.b.rich;
             default-color: Theme.muted;
             default-font-size: 14px * root.scale;
+            width: min(self.preferred-width + 1px, root.room - 15px);
+            height: self.preferred-height;
         }
     }
     if root.b.kind == 5: Rectangle {
@@ -1121,6 +1137,8 @@ export component AnswerBlock inherits VerticalLayout {
                     font-size: 13px * root.scale;
                     selection-background-color: Theme.accent.with-alpha(0.35);
                     selection-foreground-color: Theme.fg;
+                    width: min(self.preferred-width + 1px, root.room - 24px);
+                    height: self.preferred-height;
                 }
             }
         }
@@ -1139,6 +1157,8 @@ export component AnswerBlock inherits VerticalLayout {
                 font-family: "Cambria Math";
                 font-size: 16px * root.scale;
                 font-italic: true;
+                width: min(self.preferred-width + 1px, root.room - 24px);
+                height: self.preferred-height;
             }
         }
     }
@@ -1193,16 +1213,8 @@ export component RecDot inherits Rectangle {
 export component ModelChip inherits Rectangle {
     in property <string> text;
     in property <bool> ok: true;
-    in property <[ModelRow]> rows;
-    in property <int> current;
-    in property <int> mode;
-    in property <length> room: 400px;
     in property <length> max-w: 150px;
-    callback picked(int);
-    callback mode-picked(int);
-    // only for screenshots of the demo scenes: opens the list
-    in property <bool> demo-open;
-    changed demo-open => { if (self.demo-open) { popup.show(); } }
+    callback clicked();
     height: 26px;
     width: min(label.preferred-width + 44px, root.max-w);
     border-radius: 13px;
@@ -1211,7 +1223,7 @@ export component ModelChip inherits Rectangle {
     accessible-role: combobox;
     accessible-label: @tr("Нейросеть");
     accessible-value: label.text;
-    accessible-action-default => { popup.show(); }
+    accessible-action-default => { root.clicked(); }
     Rectangle {
         x: 10px;
         y: (parent.height - self.height) / 2;
@@ -1241,15 +1253,21 @@ export component ModelChip inherits Rectangle {
     cta := TipArea {
         tip: @tr("Кто отвечает и как выглядит ответ");
         mouse-cursor: MouseCursor.pointer;
-        clicked => { popup.show(); }
+        clicked => { root.clicked(); }
     }
-    popup := PopupWindow {
-        // never taller than the window itself: a low one scrolls the list
-        property <length> list-h: min(root.rows.length * 38px, root.room - 94px);
-        x: min(0px, root.width - 216px);
-        y: root.height + 4px;
-        width: 216px;
-        height: self.list-h + 46px;
+}
+
+// The list under it: the services and the modes.
+export component ModelMenu inherits Rectangle {
+    in property <[ModelRow]> rows;
+    in property <int> current;
+    in property <int> mode;
+    in property <length> list-h;
+    callback picked(int);
+    callback mode-picked(int);
+    width: 216px;
+    height: root.list-h + 46px;
+    TouchArea { }
         Rectangle {
             background: Theme.pop;
             border-radius: 10px;
@@ -1260,7 +1278,7 @@ export component ModelChip inherits Rectangle {
                 x: 4px;
                 y: 4px;
                 width: parent.width - 8px;
-                height: popup.list-h;
+                height: root.list-h;
                 content-height: root.rows.length * 38px;
                 for r[i] in root.rows: Rectangle {
                     y: i * 38px;
@@ -1284,10 +1302,10 @@ export component ModelChip inherits Rectangle {
                     }
                 }
             }
-            Rectangle { y: popup.list-h + 5px; height: 1px; background: Theme.line; }
+            Rectangle { y: root.list-h + 5px; height: 1px; background: Theme.line; }
             for m[i] in [@tr("Обычный"), @tr("Для тестов"), @tr("Свой")]: Rectangle {
                 x: 5px + i * 69px;
-                y: popup.list-h + 10px;
+                y: root.list-h + 10px;
                 width: 68px;
                 height: 30px;
                 border-radius: 7px;
@@ -1299,7 +1317,6 @@ export component ModelChip inherits Rectangle {
                 }
             }
         }
-    }
 }
 
 // Drop-down list in the colours of the app (the standard one marks the choice with Windows' own

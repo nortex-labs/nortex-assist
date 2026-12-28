@@ -39,6 +39,29 @@ const fn f(ru: &'static str, en: &'static str) -> Item {
 
 pub const VERSIONS: &[Version] = &[
     Version {
+        version: "1.7.0",
+        date: (29, 12),
+        items: &[
+            n("Окно стало маленьким: сначала только поле. Разговор появляется над ним, поле всегда внизу.", "The window is small now: only the field at first. The talk appears over it, the field is always at the bottom."),
+            n("Ответ сразу целиком: сверху самое главное, под чертой подробности. Кнопки «Подробнее» больше нет.", "The whole answer at once: the main thing on top, the details under a line. There is no More button any longer."),
+            n("Картинки в ответе: спросите, как выглядит животное, место или вещь.", "Pictures in the answer: ask what an animal, a place or a thing looks like."),
+            n("Снимок экрана виден над вопросом, с которым вы его отправили.", "A screenshot is shown over the question it was sent with."),
+            n("«Закрой все вкладки, кроме первой»: или кроме последней, ютуба, любой по названию. Сначала спрашивает.", "“Close all the tabs but the first”: or but the last one, YouTube, any by its name. It asks first."),
+            b("Помощник не мешает: вместо карточек на каждое действие меняется значок у часов. Видны только ответы, вопросы и ошибки.", "The helper stays out of the way: the icon by the clock changes instead of a card for every action. Only answers, questions and problems are shown."),
+            b("Решение теста останавливают и «перестань решать», «всё, хватит», «не решай больше». «Подожди» ставит на паузу.", "A test being solved also stops at “stop solving” in your own words; “wait” pauses it."),
+            b("Понимает кнопки румынских тестов и перед сдачей спрашивает.", "Understands the buttons of Romanian tests and asks before handing one in."),
+            b("Claude начинает отвечать примерно вдвое быстрее, если окно уже открыто.", "Claude starts answering about twice as fast when the window is already open."),
+            f("Gemini с бесплатным ключом на каждый вопрос отвечал «Лимит Gemini».", "Gemini with a free key answered every question with “limit reached”."),
+            f("Groq перестал искать в интернете.", "Groq no longer looked things up on the web."),
+            f("Помощник откликался на шмыганье и шум вместо своего имени.", "The helper took sniffing and noise for its name."),
+            f("«Не слушай меня» не выключало прослушку.", "“Stop listening to me” did not switch the listening off."),
+            f("«Перестань решать тест» закрывало вкладку с тестом.", "“Stop solving the test” closed the tab with the test."),
+            f("В тесте «Отправить вкладку» браузера принималось за сдачу, а в длинной форме портился уже отмеченный ответ.", "In a test the browser's own “Send tab” was taken for handing it in, and in a long form an answer already given could be spoiled."),
+            f("Поставленный лайк тут же снимался.", "A like was taken back right after it was given."),
+            f("Длинные слова, ссылки и таблицы вылезали за край ответа.", "Long words, links and tables stuck out of the answer."),
+        ],
+    },
+    Version {
         version: "1.6.1",
         date: (22, 12),
         items: &[

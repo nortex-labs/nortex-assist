@@ -593,8 +593,54 @@ fn pinned(widths: &[i32], shown: i32, crosses: bool) -> Option<Vec<bool>> {
     Some(widths.iter().map(|w| w * 4 < widest * 3).collect())
 }
 
-/// All the tabs of the window in front but the one shown; the pinned ones stay.
-pub fn close_others() -> Result<String, String> {
+/// The tabs meant by "первой", "второй и третьей", "последней", "ютуба", "вкладки про капибару".
+/// `sites`: what site is open in each, when it is known. None: no such tab, or it cannot be told.
+fn meant(said: &str, names: &[String], sites: &[&str]) -> Option<Vec<usize>> {
+    let words: Vec<&str> = said.split(' ').filter(|w| !w.is_empty()).collect();
+    if let &[w] = words.as_slice() {
+        let nth = crate::quick::ordinal(w).or_else(|| w.parse().ok());
+        if let Some(n) = nth {
+            return (n as usize).checked_sub(1).filter(|i| *i < names.len()).map(|i| vec![i]);
+        }
+        if w.starts_with("последн") {
+            return names.len().checked_sub(1).map(|i| vec![i]);
+        }
+        if w.starts_with("предпоследн") {
+            return names.len().checked_sub(2).map(|i| vec![i]);
+        }
+    }
+    // "ютуба", "ютубом" → youtube
+    let stem = |w: &str| w.trim_end_matches(['а', 'у', 'е', 'ы', 'и', 'о', 'й', 'м', 'я', 'ю', 'ь']).to_string();
+    let site = [said.to_string(), words.iter().map(|w| stem(w)).collect::<Vec<_>>().join(" ")].iter().find_map(|n| crate::command::site_word(n));
+    let low: Vec<String> = names.iter().map(|n| n.to_lowercase().replace('ё', "е")).collect();
+    if let Some(site) = site {
+        let known = ["youtube", "soundcloud"].contains(&site.as_str());
+        let of_site: Vec<usize> = (0..names.len()).filter(|&i| sites.get(i).is_some_and(|s| *s == site) || !known && low[i].contains(&site)).collect();
+        if !of_site.is_empty() {
+            return Some(of_site);
+        }
+    }
+    // every word said is in the name of the tab, whatever its ending or alphabet
+    let has = |name: &str, w: &str| {
+        let (s, sk) = (stem(w), crate::command::skeleton(w));
+        name.split(|c: char| !c.is_alphanumeric()).any(|n| n == w || s.chars().count() >= 3 && n.starts_with(&s) || sk.len() >= 3 && n.is_ascii() != w.is_ascii() && crate::command::skeleton(n) == sk)
+    };
+    let about: Vec<&str> = words.iter().copied().filter(|w| !["про", "и", "на", "в", "о", "об"].contains(w)).collect();
+    let named: Vec<usize> = (0..names.len()).filter(|&i| !about.is_empty() && about.iter().all(|w| has(&low[i], w))).collect();
+    if !named.is_empty() {
+        return Some(named);
+    }
+    // "первой и ютуба": all of them have to be there
+    let (a, b) = said.split_once(" и ")?;
+    let mut both = meant(a, names, sites)?;
+    both.extend(meant(b, names, sites)?);
+    both.sort_unstable();
+    both.dedup();
+    Some(both)
+}
+
+/// All the tabs of the window in front but those named by `keep` ("": the one shown); the pinned ones stay.
+pub fn close_others(keep: &str) -> Result<String, String> {
     let h = foreground();
     if !in_browser(h) {
         return Err("Впереди не браузер. Открой его и скажи ещё раз".into());
@@ -604,7 +650,15 @@ pub fn close_others() -> Result<String, String> {
         let s = read(uia, h).map_err(|_| "Не вижу вкладки браузера, ничего не закрыл".to_string())?;
         let shown: Vec<usize> = (0..s.tabs.len()).filter(|&i| s.tabs[i].on).collect();
         let &[me] = shown.as_slice() else { return Err("Не вижу вкладки браузера, ничего не закрыл".into()) };
-        let others: Vec<usize> = (0..s.tabs.len()).filter(|&i| i != me).collect();
+        let stay = if keep.is_empty() {
+            vec![me]
+        } else {
+            let names: Vec<String> = s.tabs.iter().map(|t| t.name.clone()).collect();
+            let playing = crate::media::now();
+            let sites: Vec<&str> = (0..s.tabs.len()).map(|i| site_of(&s, i, playing.as_ref())).collect();
+            meant(keep, &names, &sites).ok_or_else(|| format!("Не нашёл вкладку «{keep}», ничего не закрыл"))?
+        };
+        let others: Vec<usize> = (0..s.tabs.len()).filter(|i| !stay.contains(i)).collect();
         if others.is_empty() {
             return Ok("Других вкладок нет".into());
         }
@@ -613,6 +667,11 @@ pub fn close_others() -> Result<String, String> {
         let Some(pins) = pinned(&widths, s.tabs[me].w, crosses) else {
             return Err("Не пойму, какие вкладки закреплены, поэтому ничего не закрыл".into());
         };
+        // a tab that stays is shown first: the one shown may be among those to close
+        let show = if stay.contains(&me) { me } else { stay[0] };
+        if show != me && !select(h, &s, show) {
+            return Err("Не вышло перейти на вкладку, которая остаётся, поэтому ничего не закрыл".into());
+        }
         // from the last one: the places of the rest stay as they were read
         for (&i, _) in others.iter().zip(&pins).rev().filter(|(_, pin)| !**pin) {
             if CHAIN_ID.load(SeqCst) != id {
@@ -622,7 +681,7 @@ pub fn close_others() -> Result<String, String> {
             std::thread::sleep(Duration::from_millis(70));
         }
         std::thread::sleep(Duration::from_millis(350));
-        select(h, &s, me);
+        select(h, &s, show);
         let left = count(uia, h);
         let closed = s.tabs.len().saturating_sub(left.max(1));
         let kept = pins.iter().filter(|p| **p).count();
@@ -697,6 +756,31 @@ mod tests {
         }
         // nothing plays: a name alone does not tell
         assert_eq!(site_of_name("red flag by SOURCE MUSIC", None), "");
+    }
+
+    #[test]
+    fn tabs_that_stay() {
+        let names: Vec<String> = ["Капибара — Википедия", "Обзор ноутбука - YouTube", "капибара — Яндекс Картинки", "Новая вкладка", "Discord | Друзья"].map(String::from).to_vec();
+        let sites = ["", "youtube", "", "", ""];
+        for (said, want) in [
+            ("первой", Some(vec![0])),
+            ("2", Some(vec![1])),
+            ("последней", Some(vec![4])),
+            ("десятой", None),
+            ("ютуба", Some(vec![1])),
+            ("ютубом", Some(vec![1])),
+            ("капибары", Some(vec![0, 2])),
+            ("яндекс картинки", Some(vec![2])),
+            ("википедии", Some(vec![0])),
+            ("дискорда", Some(vec![4])),
+            ("первой и второй", Some(vec![0, 1])),
+            ("первой и ютуба", Some(vec![0, 1])),
+            ("первой и бурундука", None),
+            ("бурундука", None),
+            ("саундклауда", None),
+        ] {
+            assert_eq!(meant(said, &names, &sites), want, "{said}");
+        }
     }
 
     #[test]

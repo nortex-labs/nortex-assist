@@ -1,5 +1,5 @@
 // The small windows over the screen: the voice card, drawings, numbers, the mascot, the area picker.
-import { Theme, Field, Thinking, Mascot, Button } from "common.slint";
+import { Theme, Field, Thinking, Mascot, Button, ModelRow, ModelMenu } from "common.slint";
 
 // The voice card: only the last phrase and what came of it, like a piece of the chat.
 // The words of the user on the right, the mascot and its answer on the left.
@@ -359,71 +359,6 @@ export component InkOverlay inherits Window {
     }
 }
 
-// What Claude Code is doing in its window, in a few words, at the bottom right.
-export component TaskCard inherits Window {
-    no-frame: true;
-    always-on-top: true;
-    background: transparent;
-    title: "Nortex Assist — task";
-    default-font-family: "Segoe UI";
-    width: 360px;
-    height: min(body.preferred-height, 150px) + 62px;
-    // 0 working, 1 waiting for the user, 2 done, 3 a problem
-    in property <int> state;
-    in property <string> status;
-    in property <string> body-text;
-    callback dismiss();
-    Rectangle {
-        x: 2px;
-        y: 2px;
-        width: parent.width - 4px;
-        height: parent.height - 4px;
-        border-radius: 14px;
-        background: Theme.pop;
-        border-width: root.state == 1 ? 2px : 1px;
-        border-color: root.state == 1 ? Theme.warn : Theme.line-strong;
-        Rectangle {
-            x: 14px;
-            y: 15px;
-            width: 9px;
-            height: 9px;
-            border-radius: 4.5px;
-            background: root.state == 2 ? Theme.ok : root.state == 1 ? Theme.warn : root.state == 3 ? Theme.danger : Theme.accent;
-            opacity: root.state == 0 ? 0.35 + 0.65 * Math.abs(Math.sin(animation-tick() / 1ms * 0.15deg)) : 1;
-        }
-        Text {
-            x: 30px;
-            y: 10px;
-            width: parent.width - 44px;
-            text: "Claude Code · " + root.status;
-            color: Theme.fg;
-            font-size: 12px;
-            font-weight: 600;
-            overflow: TextOverflow.elide;
-        }
-        Rectangle {
-            clip: true;
-            x: 14px;
-            y: 34px;
-            width: parent.width - 28px;
-            height: parent.height - 44px;
-            body := Text {
-                x: 0;
-                y: 0;
-                width: parent.width;
-                height: self.preferred-height;
-                text: root.body-text;
-                color: Theme.muted;
-                font-size: 12px;
-                wrap: TextWrap.word-wrap;
-            }
-        }
-        TouchArea {
-            clicked => { root.dismiss(); }
-        }
-    }
-}
-
 // Numbers over what can be clicked in a window ("покажи кнопки"): saying a number clicks it.
 // `x`, `y`: the top left corner of the button.
 export struct LabelPos { x: length, y: length, n: int }
@@ -456,84 +391,6 @@ export component LabelsOverlay inherits Window {
             font-weight: 700;
             horizontal-alignment: center;
             vertical-alignment: center;
-        }
-    }
-}
-
-// The mascot by the mouse pointer while it hears the user: a ring that grows with the voice and a
-// small wave. Not on the screen at all while nothing is said.
-export component EarDot inherits Window {
-    no-frame: true;
-    always-on-top: true;
-    background: transparent;
-    title: "Nortex Assist — ear";
-    // 2 hears you, 3 working out the words, 4 thinking
-    in property <int> state: 2;
-    // how loud, 0–1
-    in property <float> level;
-    in property <float> zoom: 1;
-    in property <color> tint: #a99dff;
-    // 0 the program's logo; 1 spider, 2 wisp, 3 hedgehog, 4 robot, 5 bat, 6 owl, 7 cat
-    in property <int> kind: 1;
-    // "поверх окон": only a pale dot
-    in property <bool> quiet;
-    property <length> m: 34px * root.zoom;
-    property <float> loud: min(1, root.level * 1.6);
-    width: root.m + 66px;
-    height: root.m + 14px;
-    if root.quiet: Rectangle {
-        x: 10px;
-        y: 10px;
-        width: 8px;
-        height: 8px;
-        border-radius: 4px;
-        background: #8a8a92.with-alpha(root.state == 2 ? 0.45 + 0.4 * root.loud : 0.4);
-    }
-    if !root.quiet: Rectangle {
-        property <length> r: root.m + 4px + 10px * root.loud;
-        width: self.r;
-        height: self.r;
-        x: (root.m + 14px - self.r) / 2;
-        y: (root.height - self.r) / 2;
-        border-radius: self.r / 2;
-        border-width: 2px;
-        border-color: root.tint.with-alpha(root.state == 2 ? 0.95 : 0.4);
-        animate r { duration: 90ms; }
-    }
-    if !root.quiet: Mascot {
-        x: 7px;
-        y: (root.height - self.height) / 2;
-        size: root.m;
-        kind: root.kind;
-        busy: root.state != 2;
-    }
-    if !root.quiet: Rectangle {
-        x: root.m + 18px;
-        y: (root.height - self.height) / 2;
-        width: 46px;
-        height: 22px;
-        border-radius: 11px;
-        background: Theme.dark ? #14161be6 : #ffffffe6;
-        border-width: 1px;
-        border-color: Theme.line-strong;
-        if root.state == 2: Rectangle {
-            property <float> t: animation-tick() / 1ms;
-            for i in 7: Rectangle {
-                x: 8px + i * 4.5px;
-                width: 2.5px;
-                height: 3px + 13px * root.loud * Math.abs(Math.sin(parent.t * 0.4deg + i * 57deg));
-                y: (parent.height - self.height) / 2;
-                border-radius: 1.2px;
-                background: root.tint;
-            }
-        }
-        if root.state != 2: Thinking {
-            x: 12px;
-            width: 30px;
-            height: parent.height;
-            text: "";
-            size: 12px;
-            color: root.tint;
         }
     }
 }
@@ -957,5 +814,30 @@ export component SnipWindow inherits Window {
                 }
             }
         }
+    }
+}
+
+// Who answers and how: opens under its button in the chat, which stays as big as it was.
+export component MenuWindow inherits Window {
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    title: "Nortex Assist — menu";
+    default-font-family: "Segoe UI";
+    in property <[ModelRow]> rows;
+    in property <int> current;
+    in property <int> mode;
+    callback picked(int);
+    callback mode-picked(int);
+    out property <length> want-h: root.rows.length * 38px + 46px;
+    width: 216px;
+    height: root.want-h;
+    ModelMenu {
+        list-h: root.rows.length * 38px;
+        rows: root.rows;
+        current: root.current;
+        mode: root.mode;
+        picked(i) => { root.picked(i); }
+        mode-picked(i) => { root.mode-picked(i); }
     }
 }

@@ -21,6 +21,7 @@ mod phrases;
 mod screen;
 mod system;
 mod claudewatch;
+mod pics;
 mod ink;
 mod memory;
 mod files;
@@ -66,11 +67,9 @@ const CARD_FONT: f32 = 14.0;
 const ZOOM_MIN: f32 = 0.6;
 const ZOOM_MAX: f32 = 6.0;
 const MAX_SHOTS: usize = 4;
-/// Size of a window that has never been resized (logical px).
-const NORMAL_SIZE: (f32, f32) = (400.0, 460.0);
-/// The settings, the history and the first start need room: a smaller window grows to this size
-/// while they are open (and goes back when they close; the bigger size is never remembered).
-const PANEL_SIZE: (f32, f32) = (680.0, 560.0);
+/// The chat window: one width, the height follows what is in it, down to this (logical px).
+const CHAT_W: f32 = 380.0;
+const CHAT_MAX_H: f32 = 480.0;
 const BLUR_GRACE: Duration = Duration::from_millis(400);
 const OVERLAY_TIMEOUT: Duration = Duration::from_secs(20);
 const TOAST_TIME: Duration = Duration::from_millis(4000);
@@ -98,7 +97,8 @@ struct Answer {
     record_q: Option<String>,
     /// what was asked, shown in the chip above the answer
     question: String,
-    shots: usize,
+    /// the pictures sent with the question, small
+    shots: Vec<Image>,
     /// small grey line under the answer ("Gemini answered ...")
     note: String,
     /// a button under an error: "other-key", "mic", "settings"
@@ -113,8 +113,8 @@ struct Answer {
     hist_id: Option<i64>,
     /// the list of web pages under the answer is open
     sources_open: bool,
-    /// the explanation under the answer is open (None: as the question asks)
-    more: Option<bool>,
+    /// the pictures, once they are found
+    pics: Option<Vec<PicItem>>,
     /// 1 liked, -1 not
     rate: i8,
     /// just asked: its bubble pops in
@@ -161,7 +161,6 @@ fn pretty_question(q: &str) -> String {
 }
 
 struct DragState {
-    resize: bool,
     cursor: (i32, i32),
     rect: Rect,
 }
@@ -255,7 +254,6 @@ struct App {
     notice: Notice,
     /// the saved talks listed in the history and in the empty window (their ids)
     hist_ids: Vec<i64>,
-    recent_ids: Vec<i64>,
     hist_sel: Option<i64>,
     copied_gen: u64,
     ask_gen: u64,
@@ -284,7 +282,6 @@ struct App {
     pinned: bool,
     hist_open: bool,
     shown_at: Instant,
-    watched: Option<(Rect, Instant)>,
     drag: Option<DragState>,
     snip_token: Arc<AtomicU64>,
     /// own area picker while it is open, with the full screenshot it shows and (token, was_visible)
@@ -326,8 +323,6 @@ struct App {
     web_check: bool,
     /// the update strip shows "updated to X" with "what's new"
     news_pending: bool,
-    /// the window size before the settings made it taller
-    pre_settings: Option<Rect>,
     /// the window has had the keyboard focus since it was shown
     had_focus: bool,
 
@@ -339,11 +334,11 @@ struct App {
     ear_timer: Timer,
     /// every 2 s: is a game on the whole screen?
     game_timer: Timer,
-    ear_dot: Option<EarDot>,
-    /// the mascot was last needed then (heard, worked, answered): it hides a while after
-    mascot_seen: Instant,
-    mascot_timer: Timer,
-    mascot_steps: u32,
+    /// the icon by the clock: the state it shows and its size step (see `dot_apply`)
+    tray_look: (i32, u8),
+    menu_win: Option<MenuWindow>,
+    /// the last thing went well: the dot is green for a moment
+    done_at: Option<Instant>,
     /// watches over the rules of `flow` while anything is going on or shown
     guard_timer: Timer,
     /// the voice key is up by Windows' word, but its release has not come: since when
@@ -427,16 +422,10 @@ struct App {
     ink_seq: u64,
     /// the last ring: where "нажми туда" clicks, and what is there
     mark_at: Option<(i32, i32, String)>,
-    /// Claude Code's session being told about
-    task_watch: Option<claudewatch::Watch>,
-    task_win: Option<TaskCard>,
-    task_timer: Timer,
-    task_lines: Vec<String>,
-    task_state: (i32, String),
-    task_quiet: Option<Instant>,
+    /// the session of the background task
+    task_id: Option<String>,
     /// a task Claude Code does in the background: what was said; the files it wrote
     task_bg: Option<String>,
-    task_files: Vec<std::path::PathBuf>,
     /// files made or opened by voice lately, the newest first ("открой его")
     files: Vec<std::path::PathBuf>,
     /// the last change of the assistant's own, for "верни обратно"
@@ -534,18 +523,13 @@ fn lead_split(mut blocks: Vec<md::Block>) -> (Vec<md::Block>, bool) {
     }
 }
 
-/// How many pieces of an answer are shown at once: the answer itself with its formula. The rest goes
-/// under "Подробнее", unless it is too short to hide or has code in it (then everything is shown).
-fn fold_at(blocks: &[BlockItem]) -> usize {
+/// Where the line goes between the answer itself (with its formula) and the rest; None: too short to divide.
+fn line_at(blocks: &[BlockItem]) -> Option<usize> {
     let formula = md::Kind::Formula as i32;
     let keep = 1 + blocks.iter().skip(1).take_while(|b| b.kind == formula).count();
-    let rest = &blocks[keep.min(blocks.len())..];
+    let rest = blocks.get(keep..)?;
     let letters: usize = rest.iter().map(|b| b.text.chars().count()).sum();
-    if rest.iter().any(|b| b.kind == md::Kind::Code as i32) || (rest.len() <= 2 && letters <= 120) {
-        blocks.len()
-    } else {
-        keep
-    }
+    (letters > 60 || rest.len() > 1 || rest.iter().any(|b| b.kind == md::Kind::Code as i32)).then_some(keep)
 }
 
 /// "поверх окон · 70 % · текст 110 %": what the own mode sets, in a few words.
@@ -591,6 +575,37 @@ fn short_title(t: &str) -> String {
 
 fn make_image(w: u32, h: u32, rgba: &[u8]) -> Image {
     Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba, w, h))
+}
+
+/// The icon by the clock, 32×32: the program's own, with a small dot while it listens; a big dot while
+/// it hears, works (the accent) or has just finished (green). `step` 0–3 makes the big one grow.
+fn tray_icon(state: i32, step: u8, tint: (u8, u8, u8)) -> Result<tray_icon::Icon, String> {
+    static LOGO: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let logo = LOGO.get_or_init(|| {
+        let i = image::load_from_memory(include_bytes!("../ui/icon.png")).expect("embedded icon decodes");
+        image::imageops::resize(&i.to_rgba8(), 32, 32, image::imageops::FilterType::Lanczos3).into_raw()
+    });
+    let mut px = if state <= 1 { logo.clone() } else { vec![0; 32 * 32 * 4] };
+    let mut disc = |cx: f32, cy: f32, r: f32, (cr, cg, cb): (u8, u8, u8)| {
+        for (i, p) in px.chunks_exact_mut(4).enumerate() {
+            let (x, y) = ((i % 32) as f32 + 0.5 - cx, (i / 32) as f32 + 0.5 - cy);
+            // a soft edge one pixel wide
+            let a = (r + 0.5 - (x * x + y * y).sqrt()).clamp(0.0, 1.0);
+            for (v, c) in p.iter_mut().zip([cr, cg, cb, 255]) {
+                *v = (*v as f32 * (1.0 - a) + c as f32 * a).round() as u8;
+            }
+        }
+    };
+    match state {
+        0 => {}
+        1 => {
+            disc(24.0, 24.0, 8.0, (20, 20, 26));
+            disc(24.0, 24.0, 6.0, (235, 235, 245));
+        }
+        4 => disc(16.0, 16.0, 12.0, (65, 208, 122)),
+        _ => disc(16.0, 16.0, 9.0 + step as f32 * 2.0, tint),
+    }
+    tray_icon::Icon::from_rgba(px, 32, 32).map_err(|e| e.to_string())
 }
 
 /// One-line, length-limited form of a question for the chip above the answer.
@@ -807,6 +822,7 @@ impl App {
         self.shown_at = Instant::now();
         self.had_focus = false;
         self.follow_windows_theme();
+        llm::warm_chat(&self.cfg);
         let mode_changed = self.overlay_view != overlay;
         self.overlay_view = overlay;
         ui.set_overlay_view(overlay);
@@ -879,19 +895,108 @@ impl App {
             return;
         }
         let wa = native::work_area(self.hwnd());
-        let r = clamp_rect(self.cfg.bounds.unwrap_or_else(|| self.default_rect()), wa);
-        self.apply_rect(r);
+        ui.set_max_h(CHAT_MAX_H.min(wa.3 as f32 / ui.window().scale_factor() - 32.0));
+        self.fit_window();
         ui.set_win_opacity(1.0);
     }
 
-    /// Where the regular window opens when it has never been moved: bottom right corner.
+    /// As big as what is in it (`want-w`, `want-h`), growing down from where the user put it. Low on the
+    /// screen it moves up for as long as it has to; its place is remembered only when it is dragged.
+    fn fit_window(&self) {
+        if self.overlay_view || !self.visible {
+            return;
+        }
+        let ui = self.ui();
+        let scale = ui.window().scale_factor();
+        let a = self.anchor();
+        let (w, h) = ((ui.get_want_w() * scale).round() as u32, (ui.get_want_h() * scale).ceil() as u32);
+        // the settings are wider: around the same middle
+        let x = a.x - (w as i32 - (CHAT_W * scale).round() as i32) / 2;
+        let r = clamp_rect(Rect { x, y: a.y, w, h }, native::work_area_at(a.x, a.y));
+        if self.window_rect() != r {
+            self.apply_rect(r);
+        }
+    }
+
+    /// The list of services: shown under its button while `menu-open`, over the other windows.
+    fn menu_sync(&mut self) {
+        let ui = self.ui();
+        if !ui.get_menu_open() || !self.visible || self.overlay_view {
+            if let Some(m) = &self.menu_win {
+                let _ = m.hide();
+            }
+            return;
+        }
+        if self.menu_win.is_none() {
+            let Ok(m) = MenuWindow::new() else { return log_err("menu window") };
+            m.on_picked(|i| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(move |a| {
+                        a.ui().set_menu_open(false);
+                        a.menu_sync();
+                        a.model_row_picked(i.max(0) as usize)
+                    })
+                });
+            });
+            m.on_mode_picked(|i| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(move |a| {
+                        a.ui().set_menu_open(false);
+                        a.menu_sync();
+                        a.ui().invoke_mode_picked(i)
+                    })
+                });
+            });
+            self.menu_win = Some(m);
+        }
+        let Some(m) = &self.menu_win else { return };
+        let t = m.global::<Theme>();
+        t.set_dark(self.dark);
+        set_custom_theme(&t, self.cfg.custom_rgb());
+        t.set_accent_name(self.cfg.accent().into());
+        m.set_rows(ui.get_model_rows());
+        m.set_current(ui.get_provider_index());
+        m.set_mode(ui.get_mode_index());
+        let scale = ui.window().scale_factor();
+        let r = self.window_rect();
+        let wa = native::work_area_at(r.x, r.y);
+        let (w, h) = ((216.0 * scale).round() as i32, (m.get_want_h() * scale).ceil() as i32);
+        let x = r.x + (ui.get_menu_x() * scale) as i32;
+        // above the button when there is no room under it
+        let below = r.y + (32.0 * scale) as i32;
+        let y = if below + h > wa.1 + wa.3 { (r.y - h).max(wa.1) } else { below };
+        m.window().set_position(slint::PhysicalPosition::new(x, y));
+        let _ = m.show();
+        match hwnd_of(m.window()) {
+            Some(hw) => {
+                native::overlay_style(hw, false);
+                native::set_window_rect(hw, x, y, w as u32, h as u32);
+                native::raise(hw);
+                // the chat keeps the keyboard (Esc closes the list)
+                self.force_focus_if_lost();
+            }
+            // shown for the first time: Windows has no window for it yet
+            None => Timer::single_shot(Duration::from_millis(25), || with_app(move |a| a.menu_sync())),
+        }
+    }
+
+    /// The list of services has the focus: it is still our window.
+    fn menu_focused(&self) -> bool {
+        self.menu_win.as_ref().filter(|m| m.window().is_visible()).and_then(|m| hwnd_of(m.window())).is_some_and(|h| h == native::foreground())
+    }
+
+    /// The place chosen by the user.
+    fn anchor(&self) -> Rect {
+        let d = self.default_rect();
+        self.cfg.chat_at.map_or(d, |(x, y)| Rect { x, y, ..d })
+    }
+
+    /// Where the window opens when it has never been moved: in the middle, near the top.
     fn default_rect(&self) -> Rect {
         let scale = self.ui().window().scale_factor();
         let wa = native::work_area(self.hwnd());
-        let (lw, lh) = normal_size();
-        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
-        let m = (16.0 * scale) as i32;
-        Rect { x: wa.0 + wa.2 - w as i32 - m, y: wa.1 + wa.3 - h as i32 - m, w, h }
+        let (w, h) = ((CHAT_W * scale).round() as u32, (105.0 * scale) as u32);
+        Rect { x: wa.0 + (wa.2 - w as i32) / 2, y: wa.1 + wa.3 / 8, w, h }
     }
 
     /// The overlay opens at the top left corner of the regular chat window (wherever the user
@@ -902,7 +1007,7 @@ impl App {
         }
         let ui = self.ui();
         let scale = ui.window().scale_factor();
-        let anchor = self.cfg.bounds.unwrap_or_else(|| self.default_rect());
+        let anchor = self.anchor();
         let wa = native::work_area_at(anchor.x, anchor.y);
         let (w, h) = ((ui.get_ov_want_w() * scale).ceil() as u32, (ui.get_ov_want_h() * scale).ceil() as u32);
         let r = clamp_rect(Rect { x: anchor.x, y: anchor.y, w, h }, wa);
@@ -913,7 +1018,7 @@ impl App {
 
     /// Light letters over a dark page, dark ones over a light page.
     fn overlay_ink(&self) {
-        let anchor = self.cfg.bounds.unwrap_or_else(|| self.default_rect());
+        let anchor = self.anchor();
         let now = self.window_rect();
         let (w, h) = (now.w.clamp(60, 700), now.h.clamp(24, 200));
         if let Some(dark) = native::screen_is_dark(anchor.x, anchor.y, w as i32, h as i32) {
@@ -957,12 +1062,6 @@ impl App {
             p.global::<Theme>().set_dark(dark);
         }
         if let Some(w) = &self.picker {
-            w.global::<Theme>().set_dark(dark);
-        }
-        if let Some(w) = &self.ear_dot {
-            w.global::<Theme>().set_dark(dark);
-        }
-        if let Some(w) = &self.task_win {
             w.global::<Theme>().set_dark(dark);
         }
     }
@@ -1066,7 +1165,7 @@ impl App {
     fn save_own_mode(&mut self) {
         self.cfg.own_mode = Some(self.cfg.mode_set());
         self.save_now();
-        self.flash_pill(&i18n::tr("Запомнено как режим «Свой»"));
+        self.note_card(3, &i18n::tr("Запомнено как режим «Свой»"));
     }
 
     /// A colour from the palette: becomes the accent, and the HEX field shows it.
@@ -1133,7 +1232,9 @@ impl App {
         self.visible = false;
         self.overlay_view = false;
         self.auto_hide = None;
-        self.watched = None;
+        self.ui().set_menu_open(false);
+        self.menu_sync();
+        llm::claude_chat_spare_stop();
         self.esc_sync();
         self.last_hide = Instant::now();
         self.tick_timer.stop();
@@ -1151,26 +1252,23 @@ impl App {
         });
     }
 
-    fn drag_start(&mut self, resize: bool) {
-        self.drag = Some(DragState { resize, cursor: native::cursor_pos(), rect: self.window_rect() });
+    fn drag_start(&mut self) {
+        self.drag = Some(DragState { cursor: native::cursor_pos(), rect: self.window_rect() });
     }
 
     fn drag_move(&mut self) {
         let Some(d) = &self.drag else { return };
         let (cx, cy) = native::cursor_pos();
-        let (dx, dy) = (cx - d.cursor.0, cy - d.cursor.1);
-        let r = d.rect;
-        let next = if d.resize {
-            let scale = self.ui().window().scale_factor();
-            let (min_w, min_h) = ((self.ui().get_min_w() * scale) as i64, (self.ui().get_min_h() * scale) as i64);
-            Rect { w: (r.w as i64 + dx as i64).max(min_w) as u32, h: (r.h as i64 + dy as i64).max(min_h) as u32, ..r }
-        } else {
-            Rect { x: r.x + dx, y: r.y + dy, ..r }
-        };
-        self.apply_rect(next);
+        let r = Rect { x: d.rect.x + cx - d.cursor.0, y: d.rect.y + cy - d.cursor.1, ..d.rect };
+        // the size may have changed since the drag began
+        let now = self.window_rect();
+        self.apply_rect(Rect { w: now.w, h: now.h, ..r });
+        let w = (CHAT_W * self.ui().window().scale_factor()).round() as u32;
+        self.cfg.chat_at = Some((r.x + (now.w as i32 - w as i32) / 2, r.y));
+        self.save_soon();
     }
 
-    /// Called from a 120 ms timer: hides on focus loss and persists the window geometry.
+    /// Called from a 120 ms timer: hides on focus loss.
     fn tick(&mut self) {
         if !self.visible {
             return;
@@ -1205,25 +1303,15 @@ impl App {
             && self.voice.is_none()
             && self.shown_at.elapsed() > BLUR_GRACE
             && native::foreground() != h
+            && !self.menu_focused()
         {
             self.hide_window();
             return;
         }
-        if self.pre_settings.is_some() {
-            return; // the taller settings size is not remembered
-        }
-        let now = self.window_rect();
-        if now.w == 0 || now.h == 0 {
-            return;
-        }
-        match &self.watched {
-            Some((r, since)) if *r == now => {
-                if since.elapsed() > Duration::from_millis(400) && self.cfg.bounds != Some(now) {
-                    self.cfg.bounds = Some(now);
-                    self.save_now();
-                }
-            }
-            _ => self.watched = Some((now, Instant::now())),
+        // a pinned window stays when the user goes elsewhere, its list does not
+        if self.ui().get_menu_open() && self.had_focus && native::foreground() != h && !self.menu_focused() {
+            self.ui().set_menu_open(false);
+            self.menu_sync();
         }
     }
 
@@ -1243,10 +1331,10 @@ impl App {
         });
     }
 
-    /// The answer's pieces for the screen, and whether it starts with the answer itself.
-    fn blocks_of(text: &str, accent: &str) -> (Vec<BlockItem>, bool) {
+    /// The answer's pieces for the screen: the answer itself, a line, the rest.
+    fn blocks_of(text: &str, accent: &str) -> Vec<BlockItem> {
         let (parts, lead) = lead_split(md::parse(text));
-        let list = parts
+        let mut list: Vec<BlockItem> = parts
             .into_iter()
             .enumerate()
             .map(|(i, b)| {
@@ -1262,22 +1350,19 @@ impl App {
                 BlockItem { kind, text: txt.into(), rich, label: b.label.into() }
             })
             .collect();
-        (list, lead)
+        if let Some(i) = line_at(&list).filter(|_| lead) {
+            list.insert(i, BlockItem { kind: 8, ..Default::default() });
+        }
+        list
     }
 
     fn feed_item(&self, t: &Answer, accent: &str) -> FeedItem {
         let text = md::without_mark(&t.text);
-        let (mut blocks, lead) = if t.is_error {
-            (vec![BlockItem { kind: 0, text: text.as_str().into(), rich: slint::StyledText::from_plain_text(&text), label: "".into() }], false)
+        let blocks = if t.is_error {
+            vec![BlockItem { kind: 0, text: text.as_str().into(), rich: slint::StyledText::from_plain_text(&text), label: "".into() }]
         } else {
             Self::blocks_of(&text, accent)
         };
-        let more_open = t.more.unwrap_or_else(|| llm::wants_explanation(&t.question));
-        let fold = if lead { fold_at(&blocks) } else { blocks.len() };
-        let more = fold < blocks.len();
-        if !more_open {
-            blocks.truncate(fold);
-        }
         let action_text = match t.action.as_str() {
             "other-key" => i18n::tr("Добавить нейросеть"),
             "mic" => i18n::tr("Открыть настройки микрофона"),
@@ -1298,9 +1383,12 @@ impl App {
             web: found.is_some() && !(t.waiting && t.text.is_empty()),
             sources: ModelRc::new(VecModel::from(sources)),
             sources_open: t.sources_open,
+            pics: ModelRc::new(VecModel::from(t.pics.clone().unwrap_or_default())),
+            // told when the search is over, so that the answer does not jump twice
+            pics_more: t.pics.as_ref().and_then(|_| md::split_pics(&t.text).1).map(|(_, local)| pics::google(&local)).unwrap_or_default().into(),
             next: ModelRc::new(VecModel::from(next)),
             q: question_line(&t.question).into(),
-            shots: t.shots as i32,
+            shots: ModelRc::new(VecModel::from(t.shots.iter().map(|img| ThumbItem { img: img.clone() }).collect::<Vec<_>>())),
             files: t.files.as_str().into(),
             blocks: ModelRc::new(VecModel::from(blocks)),
             note: note.into(),
@@ -1310,11 +1398,28 @@ impl App {
             open: t.open,
             preview: first_line(&md::plain(&text)).into(),
             waiting: t.waiting,
-            more_open,
-            more,
             rate: t.rate as i32,
             fresh: t.fresh,
         }
+    }
+
+    /// The newest answer is about something worth seeing: its pictures, in a second or two.
+    fn find_pics(&mut self) {
+        let Some(t) = self.turns.last_mut() else { return };
+        t.pics = None;
+        let Some((en, local)) = md::split_pics(&t.text).1.filter(|_| !t.is_error) else { return };
+        let text = t.text.clone();
+        std::thread::spawn(move || {
+            let found = pics::find(&en, &local);
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(move |a| {
+                    // the same answer still here: the dialog may have gone on, or a new one begun
+                    let Some(t) = a.turns.iter_mut().rev().find(|t| t.text == text) else { return };
+                    t.pics = Some(found.into_iter().map(|p| PicItem { title: p.title.into(), url: p.page.into(), img: make_image(p.w, p.h, &p.rgba) }).collect());
+                    a.render();
+                })
+            });
+        });
     }
 
     /// The accent as "#rrggbb" for the inline Markdown of the answers (links, code).
@@ -1360,9 +1465,6 @@ impl App {
         };
         ui.set_body_text(body.into());
         ui.set_thinking(last.is_some_and(|t| t.waiting));
-        if self.turns.is_empty() && !self.overlay_view {
-            self.refresh_recent();
-        }
         self.fit_overlay();
     }
 
@@ -1459,13 +1561,6 @@ impl App {
             self.history.rate(id, t.rate);
         }
         self.render();
-    }
-
-    fn toggle_more(&mut self, i: usize) {
-        if let Some(t) = self.turns.get_mut(i) {
-            t.more = Some(!t.more.unwrap_or_else(|| llm::wants_explanation(&t.question)));
-            self.render();
-        }
     }
 
     /// "Groq · Qwen" in the header, and the list of those who can answer.
@@ -1870,7 +1965,6 @@ impl App {
             is_error: false,
             record_q: record_q.clone(),
             question,
-            shots: req.images.len(),
             note: String::new(),
             action: String::new(),
             open: true,
@@ -1907,6 +2001,20 @@ impl App {
         self.set_busy(true);
         let cfg = self.cfg.clone();
         let live = self.live_req.clone();
+        let pictures = req.images.clone();
+        if !pictures.is_empty() {
+            std::thread::spawn(move || {
+                let small: Vec<_> = pictures.iter().filter_map(|b| clip::small(b, 420)).collect();
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(move |a| {
+                        if let Some(t) = a.turns.last_mut().filter(|_| a.req_id == id) {
+                            t.shots = small.iter().map(|(w, h, px)| make_image(*w, *h, px)).collect();
+                            a.render();
+                        }
+                    })
+                });
+            });
+        }
         std::thread::spawn(move || {
             let on_chunk = |t: &str| {
                 let t = t.to_string();
@@ -2017,6 +2125,7 @@ impl App {
                 t.action = action.to_string();
             }
         }
+        self.find_pics();
         self.render();
     }
 
@@ -2071,17 +2180,30 @@ impl App {
         }
         let was_busy = self.busy;
         self.stop();
-        if was_busy && self.pinned {
+        if was_busy {
             return;
         }
-        // one step at a time: the settings, the history, the chat itself
+        // one step at a time: the settings, the history, the answer, the window itself
         if self.ui().get_settings_open() {
             return self.close_settings();
         }
         if self.hist_open {
             return self.hide_hist();
         }
+        if !self.turns.is_empty() {
+            return self.new_chat_clicked();
+        }
         self.hide_window();
+    }
+
+    /// Up in the empty field: what was asked last.
+    fn last_question(&mut self) {
+        let here = self.turns.last().map(|t| t.question.clone());
+        // "[скриншот]" and the like are not words of the user
+        let q = here.or_else(|| self.history.all().iter().map(|e| pretty_question(&e.q)).find(|q| !q.starts_with('[')));
+        if let Some(q) = q {
+            self.ui().set_composer_text(q.into());
+        }
     }
 
     fn tray_open(&mut self) {
@@ -2110,7 +2232,6 @@ impl App {
         self.hist_open = false;
         self.ui().set_history_open(false);
         self.ui().set_history_blocks(ModelRc::default());
-        self.shrink_back();
     }
 
     /// One line of a saved talk for the lists.
@@ -2153,7 +2274,7 @@ impl App {
             return;
         };
         ui.set_history_q(pretty_question(&e.q).into());
-        ui.set_history_blocks(ModelRc::new(VecModel::from(Self::blocks_of(&md::without_mark(&e.a), &self.accent_hex()).0)));
+        ui.set_history_blocks(ModelRc::new(VecModel::from(Self::blocks_of(&md::without_mark(&e.a), &self.accent_hex()))));
         ui.set_history_sel(i as i32);
     }
 
@@ -2172,13 +2293,6 @@ impl App {
         self.refresh_history();
     }
 
-    /// The last talks for the empty window.
-    fn refresh_recent(&mut self) {
-        let last: Vec<(i64, HistItem)> = self.history.all().iter().take(3).map(|e| (e.id, Self::hist_item(e, true))).collect();
-        self.recent_ids = last.iter().map(|f| f.0).collect();
-        self.ui().set_recent(ModelRc::new(VecModel::from(last.into_iter().map(|f| f.1).collect::<Vec<_>>())));
-    }
-
     fn toggle_history(&mut self) {
         if self.hist_open {
             return self.hide_hist();
@@ -2190,7 +2304,6 @@ impl App {
         self.hist_sel = None;
         self.ui().set_history_query("".into());
         self.refresh_history();
-        self.grow_for_panel();
         self.ui().set_history_open(true);
     }
 
@@ -2209,7 +2322,6 @@ impl App {
             question: pretty_question(&e.q),
             hist_id: Some(e.id),
             rate: e.r,
-            shots: 0,
             note: String::new(),
             action: String::new(),
             open: true,
@@ -2220,6 +2332,7 @@ impl App {
         self.composer = Some(Composer::FollowUp);
         self.ui().set_composer_on(true);
         self.update_placeholder();
+        self.find_pics();
         self.render();
         self.focus_input_soon();
     }
@@ -2442,6 +2555,8 @@ impl App {
         if was_visible {
             self.hide_window();
         }
+        // made ready while the area is being chosen
+        llm::warm_chat(&self.cfg);
         let token = self.snip_token.clone();
         // the one-key Alt+W always opens the area picker: drag an area for the panel,
         // click or Enter for the whole screen at once
@@ -2706,7 +2821,7 @@ impl App {
                 return self.show_window();
             }
         };
-        self.flash_pill(&note);
+        self.note_card(3, &note);
     }
 
     /// A short message: on the card, and gone by itself.
@@ -2714,13 +2829,16 @@ impl App {
         if self.voice.is_some() {
             return;
         }
-        let state = if is_problem(text) { 2 } else { 1 };
+        self.note_card(if is_problem(text) { 2 } else { 1 }, text);
+    }
+
+    fn note_card(&mut self, state: i32, text: &str) {
         // about a voice command: on its card, done or not
         if self.heard().is_some() || self.card_pinned {
             return self.live(state, text);
         }
         self.put_card(state, text, "");
-        self.card_timer(if state == 2 { 8 } else { 3 + text.chars().count() as u64 / 30 });
+        self.card_timer(if state == 2 { 8 } else { 4 + text.chars().count() as u64 / 30 });
     }
 
     // ---------- pasted images ----------
@@ -2783,7 +2901,7 @@ impl App {
         }
         if !self.cfg.usable(p) || !llm::cli_installed(p) {
             let name = self.cfg.name_of(p);
-            return self.flash_pill(&format!("{name}: нет ключа или программы"));
+            return self.note_card(2, &format!("{name}: нет ключа или программы"));
         }
         self.choose_provider(p);
         let name = self.cfg.name_of(p);
@@ -2880,7 +2998,7 @@ impl App {
         let loud = levels.last().copied().unwrap_or(0.0);
         let model = ModelRc::new(VecModel::from(levels));
         if v.popup {
-            self.mascot_apply(loud);
+            self.dot_apply(loud);
         } else {
             let ui = self.ui();
             ui.set_rec_levels(model);
@@ -3026,9 +3144,23 @@ impl App {
                     study::resume();
                     return;
                 }
+                if study::is_pause_word(&text) {
+                    study::pause();
+                    return;
+                }
+                // anything the AI would have to make out: it would click over the test
+                if study::running() && command::parse_all(&text).is_none() && !command::is_stop(&text) {
+                    crate::logging::trace(&format!("ФРАЗА «{text}» — идёт тест, к нейросети не отдаю"));
+                    return self.live(1, "Решаю тест. Скажи «стоп», чтобы остановить");
+                }
+            } else if study::is_stop_solving(&text) {
+                return self.live(1, "Сейчас ничего не решаю");
             }
         }
         if v.command && command::is_stop(&text) {
+            if self.ear.is_none() {
+                return self.flash_pill("Я и так не слушаю");
+            }
             return self.ear_off();
         }
         if v.command && command::is_new_voice(&text) {
@@ -3256,11 +3388,13 @@ impl App {
                 self.history.add(self.cfg.history_on(), &said, &text);
                 let whole = study::mode_of(&said) == study::Mode::All || said.starts_with("F9");
                 let short = match text.split_once("\nПроверь: ") {
-                    Some((_, p)) if whole => format!("Тест решён. Проверь: {p}"),
-                    _ if whole => text.lines().find(|l| l.starts_with("Осталось нажать")).map_or("Тест решён ✓".to_string(), |l| format!("Тест решён. {l}")),
+                    // no answers at all: said so, not "solved"
+                    _ if whole && text.starts_with("Ничего") => return self.live(2, &text.replace('\n', ". ")),
+                    Some((_, p)) if whole => format!("{}. Проверь: {p}", solved(&text)),
+                    _ if whole => text.lines().find(|l| l.starts_with("Осталось нажать")).map_or(format!("{} ✓", solved(&text)), |l| format!("{}. {l}", solved(&text))),
                     _ => text.clone(),
                 };
-                self.live(if whole { 1 } else { 3 }, &short);
+                self.live(if whole && short.ends_with('✓') { 1 } else { 3 }, &short);
                 self.acted(&said, &did);
             }
             study::Outcome::Stopped(why) if why == "Остановился" => self.live(1, "Остановил решение"),
@@ -3275,7 +3409,7 @@ impl App {
                     ear.follow = Some((Instant::now() + Duration::from_secs(20), 3));
                 }
                 let problems = text.split_once("\nПроверь: ").map(|(_, p)| format!(" Проверь: {p}")).unwrap_or_default();
-                self.card_with_buttons(3, &format!("Тест решён.{problems}"), &format!("{} ✓", name), "Не отправлять", CardButtons::Do(cmd, said));
+                self.card_with_buttons(3, &format!("{}.{problems}", solved(&text)), &format!("{} ✓", name), "Не отправлять", CardButtons::Do(cmd, said));
             }
         }
     }
@@ -3300,6 +3434,7 @@ impl App {
                 self.ui().set_composer_on(true);
                 self.update_placeholder();
             }
+            self.find_pics();
             self.render();
         }
         // a new recording started meanwhile: the card would cover its pill
@@ -3338,7 +3473,7 @@ impl App {
         self.last_card = (text.to_string(), state, heard.clone());
         self.put_card(state, text, &heard);
         if state == 0 {
-            return self.still_working(text, &heard);
+            return self.still_working();
         }
         self.card_timer(match state {
             1 => 3,
@@ -3348,23 +3483,10 @@ impl App {
         });
     }
 
-    /// Long work: the card says it is still going, so that silence is not taken for a hang.
-    fn still_working(&mut self, base: &str, heard: &str) {
+    /// Long work: whatever stood on the card must not go on its timer meanwhile.
+    fn still_working(&mut self) {
         self.work_since = Some(Instant::now());
         self.card_id += 1;
-        let card = self.card_id;
-        for (secs, more) in [(5u64, "ещё думаю"), (12, "долго, но работаю"), (30, "почти… задача непростая")] {
-            let (base, heard) = (base.to_string(), heard.to_string());
-            Timer::single_shot(Duration::from_secs(secs), move || {
-                with_app(move |a| {
-                    if a.card_id == card && a.work_since.is_some() && a.voice.is_none() {
-                        let of_task = a.card_task;
-                        a.put_card(0, &format!("{base} · {more} ({secs} с)"), &heard);
-                        a.card_task = of_task;
-                    }
-                })
-            });
-        }
     }
 
     fn put_card(&mut self, state: i32, text: &str, heard: &str) {
@@ -3376,13 +3498,13 @@ impl App {
             self.work_since = None;
         }
         self.guard_start();
-        // the drawing or the numbers just asked for are the answer themselves: no card over them
-        // saying "done". The answer to anything else is shown
-        let drawn = (!self.ink.is_empty() && self.ink_by == self.phrase) || (self.labels.is_some() && self.labels_by == self.phrase);
-        if state == 1 && !self.card_pinned && drawn {
+        // all goes well: nothing on the screen but the dot on the taskbar
+        if state <= 1 && !self.card_pinned {
+            self.done_at = (state == 1).then(Instant::now);
             if let Some(p) = &self.pill {
                 let _ = p.hide();
             }
+            self.dot_apply(0.0);
             self.guide_sync();
             return self.esc_sync();
         }
@@ -3416,8 +3538,7 @@ impl App {
         p.set_zoom(zoom);
         p.set_card_w(w.max(300.0));
         self.place_pill();
-        // one mascot on the screen: it is on the card now
-        self.mascot_apply(0.0);
+        self.dot_apply(0.0);
         self.raise_soon();
         self.guide_sync();
         self.esc_sync();
@@ -3696,7 +3817,7 @@ impl App {
                     Some((_, end, _)) => format!("Осталось {}", phrases::say_duration(end.saturating_duration_since(now).as_secs().max(1))),
                     None => "Таймеров нет".into(),
                 };
-                self.flash_pill(&text);
+                self.note_card(3, &text);
             }
             // found on the screen first, then pressed and checked
             Cmd::Click { .. } | Cmd::Pick(_) | Cmd::Full(_) | Cmd::Skip => self.run_chain(vec![cmd], said, 0, None),
@@ -4049,6 +4170,8 @@ impl App {
                 if proof::checked(&cmd) && screen::CHAIN.load(std::sync::atomic::Ordering::SeqCst) {
                     self.live(0, &doing(&note));
                     self.note = Some(did(&note));
+                } else if matches!(cmd, Cmd::Time | Cmd::Date | Cmd::Battery | Cmd::NowPlaying | Cmd::Volume { set: None, by: 0 }) {
+                    self.note_card(3, &note); // asked to know it
                 } else {
                     self.flash_pill(&note);
                 }
@@ -4111,17 +4234,15 @@ impl App {
             }
         }
         if claude {
-            let session = claudewatch::new_id();
-            match command::open_claude_in(&p, &session) {
+            match command::open_claude_in(&p, &claudewatch::new_id()) {
                 Ok(()) => {
                     done.push("Claude Code");
-                    self.task_begin(session, &format!("проект «{}»", p.title));
                 }
                 Err(e) => errors.push(e),
             }
         }
         let note = if done.is_empty() { errors.join("; ") } else { format!("«{}»: открываю {}", p.title, done.join(" и ")) };
-        self.flash_pill(&note);
+        self.note_card(if done.is_empty() { 2 } else { 1 }, &note);
         self.acted(said, &format!("{note} — папка {}", p.path.display()));
     }
 
@@ -4188,8 +4309,7 @@ impl App {
                 is_error: true,
                 record_q: None,
                 question: i18n::tr("Голосовой ввод"),
-                shots: 0,
-                note: String::new(),
+                    note: String::new(),
                 action: action.to_string(),
                 open: true,
                 waiting: false,
@@ -4214,7 +4334,7 @@ impl App {
             if let Some(p) = &self.pill {
                 let _ = p.hide();
             }
-            self.mascot_wake();
+            self.dot_apply(0.0);
             return self.esc_sync();
         }
         if phase == 2 {
@@ -4222,7 +4342,7 @@ impl App {
             let state = if message.ends_with('…') { 0 } else if is_problem(message) { 2 } else { 1 };
             self.put_card(state, message, &heard);
             if state == 0 {
-                self.still_working(message, &heard);
+                self.still_working();
             }
             return;
         }
@@ -4313,7 +4433,7 @@ impl App {
     /// something to close.
     fn esc_sync(&mut self) {
         let need = !self.keys_off_for_game
-            && (self.voice.as_ref().is_some_and(|v| v.popup) || !self.ink.is_empty() || self.labels.is_some() || (self.visible && self.overlay_view) || self.card_visible());
+            && (self.voice.as_ref().is_some_and(|v| v.popup) || !self.ink.is_empty() || self.labels.is_some() || (self.visible && self.overlay_view) || self.card_visible() || (self.work_since.is_some() && !self.card_task));
         if !need {
             return self.drop_escape_key();
         }
@@ -4360,7 +4480,7 @@ impl App {
         self.asked = None;
         if self.voice.is_some() {
             self.voice_cancel();
-        } else if self.labels.is_some() || !self.ink.is_empty() || self.card_visible() {
+        } else if self.labels.is_some() || !self.ink.is_empty() || self.card_visible() || (self.work_since.is_some() && !self.card_task) {
             if self.work_since.take().is_some() && !study::running() && self.task_bg.is_none() {
                 self.voice_id += 1;
                 self.new_chain();
@@ -4710,20 +4830,11 @@ impl App {
         }
     }
 
-    /// The window goes back to the size it had before the settings or the history.
-    fn shrink_back(&mut self) {
-        if let Some(r) = self.pre_settings.take() {
-            self.apply_rect(r);
-            self.watched = None;
-        }
-    }
-
     // ---- the very first start: who answers, then the mascot ----
 
     fn setup_start(&mut self) {
         self.open_chat();
         self.fill_settings();
-        self.grow_for_panel();
         self.ui().set_setup_step(1);
     }
 
@@ -4735,7 +4846,6 @@ impl App {
         }
         ui.set_setup_step(0);
         ui.set_api_key("".into());
-        self.shrink_back();
         self.focus_input_soon();
     }
 
@@ -4747,7 +4857,6 @@ impl App {
         self.fill_settings();
         self.fill_memory_ui();
         self.fill_voice_ui();
-        self.grow_for_panel();
         let ui = self.ui();
         ui.set_setup_step(0);
         ui.set_ask_text("".into());
@@ -4766,7 +4875,6 @@ impl App {
         self.key_done();
         ui.set_settings_open(false);
         ui.set_settings_note("".into());
-        self.shrink_back();
         ui.set_api_key("".into());
         self.smart_explain = false;
         ui.set_smart_explain(false);
@@ -4775,29 +4883,6 @@ impl App {
         if self.composer.is_some() {
             self.focus_input_soon();
         }
-    }
-
-    /// A small window grows for the settings and the history: upwards when it sits in the lower half of the
-    /// screen, so its bottom edge stays where it was.
-    fn grow_for_panel(&mut self) {
-        if self.pre_settings.is_some() || self.overlay_view {
-            return;
-        }
-        let cur = self.window_rect();
-        if cur.w == 0 || cur.h == 0 {
-            return;
-        }
-        let scale = self.ui().window().scale_factor();
-        let wa = native::work_area(self.hwnd());
-        let w = cur.w.max((PANEL_SIZE.0 * scale) as u32);
-        let h = cur.h.max((PANEL_SIZE.1 * scale) as u32);
-        if (w, h) == (cur.w, cur.h) {
-            return;
-        }
-        let x = if cur.x + cur.w as i32 / 2 > wa.0 + wa.2 / 2 { cur.x + cur.w as i32 - w as i32 } else { cur.x };
-        let y = if cur.y + cur.h as i32 / 2 > wa.1 + wa.3 / 2 { cur.y + cur.h as i32 - h as i32 } else { cur.y };
-        self.pre_settings = Some(cur);
-        self.apply_rect(clamp_rect(Rect { x, y, w, h }, wa));
     }
 
     /// The "Модель" row in "Расширенные": Gemini's list (Groq has one model, an own service
@@ -5654,19 +5739,6 @@ fn renderer_name() -> String {
     "skia-software".into()
 }
 
-/// The regular window size; debug builds can try others (NORTEX_SIZE=420x560) for screenshots.
-fn normal_size() -> (f32, f32) {
-    #[cfg(debug_assertions)]
-    if let Ok(s) = std::env::var("NORTEX_SIZE") {
-        if let Some((w, h)) = s.split_once('x') {
-            if let (Ok(w), Ok(h)) = (w.trim().parse::<f32>(), h.trim().parse::<f32>()) {
-                return (w, h);
-            }
-        }
-    }
-    NORMAL_SIZE
-}
-
 fn main() {
     std::panic::set_hook(Box::new(|info| log_err(&format!("panic: {info}"))));
     if std::env::args().any(|a| a == update::AFTER_UPDATE_ARG) {
@@ -5810,7 +5882,6 @@ fn main() {
         update_error: String::new(),
         notice: Notice::None,
         hist_ids: Vec::new(),
-        recent_ids: Vec::new(),
         hist_sel: None,
         copied_gen: 0,
         ask_gen: 0,
@@ -5833,7 +5904,6 @@ fn main() {
         pinned: false,
         hist_open: false,
         shown_at: Instant::now(),
-        watched: None,
         drag: None,
         snip_token: Arc::new(AtomicU64::new(0)),
         picker: None,
@@ -5861,7 +5931,6 @@ fn main() {
         smart_explain: false,
         web_check: false,
         news_pending,
-        pre_settings: None,
         had_focus: false,
         voice: None,
         voice_id: 0,
@@ -5869,11 +5938,10 @@ fn main() {
         ear: None,
         ear_timer: Timer::default(),
         game_timer: Timer::default(),
-        ear_dot: None,
-        mascot_seen: Instant::now(),
-        mascot_timer: Timer::default(),
+        tray_look: (0, 0),
+        menu_win: None,
+        done_at: None,
         guard_timer: Timer::default(),
-        mascot_steps: 0,
         key_up: None,
         work_since: None,
         raise_tries: 0,
@@ -5919,14 +5987,8 @@ fn main() {
         ink_clear: None,
         ink_seq: 0,
         mark_at: None,
-        task_watch: None,
-        task_win: None,
-        task_timer: Timer::default(),
-        task_lines: Vec::new(),
-        task_state: (0, String::new()),
-        task_quiet: None,
+        task_id: None,
         task_bg: None,
-        task_files: Vec::new(),
         files: Vec::new(),
         undo: None,
         asked: None,
@@ -5946,16 +6008,22 @@ fn main() {
     ui.on_retry(|| with_app(move |a| a.retry()));
     ui.on_copy_turn(|i| with_app(move |a| a.copy_turn(i.max(0) as usize)));
     ui.on_rate_answer(|i, v| with_app(move |a| a.rate_answer(i.max(0) as usize, v.signum() as i8)));
-    ui.on_toggle_more(|i| with_app(move |a| a.toggle_more(i.max(0) as usize)));
     ui.on_model_row_picked(|i| {
         let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.model_row_picked(i.max(0) as usize)));
     });
-    ui.on_recent_picked(|i| {
+    ui.on_size_changed(|| {
+        let _ = slint::invoke_from_event_loop(|| with_app(move |a| a.fit_window()));
+    });
+    ui.on_menu_changed(|| {
+        let _ = slint::invoke_from_event_loop(|| with_app(move |a| a.menu_sync()));
+    });
+    ui.on_show_screen(|| {
         with_app(move |a| {
-            let id = a.recent_ids.get(i.max(0) as usize).copied();
-            a.history_go_on(id)
+            a.shot_auto = false;
+            a.start_screenshot()
         })
     });
+    ui.on_last_question(|| with_app(move |a| a.last_question()));
     ui.on_notice_agreed(|| with_app(move |a| a.notice_answer(true)));
     ui.on_notice_declined(|| with_app(move |a| a.notice_answer(false)));
     ui.on_history_search(|| with_app(move |a| a.refresh_history()));
@@ -6009,10 +6077,8 @@ fn main() {
     ui.on_escape_pressed(|| with_app(move |a| a.close_pressed()));
     // Moving/resizing is done by following the cursor ourselves rather than via the native
     // modal loop, which swallows the mouse-up and leaves the toolkit's buttons unresponsive.
-    ui.on_drag_start(|| with_app(move |a| a.drag_start(false)));
+    ui.on_drag_start(|| with_app(move |a| a.drag_start()));
     ui.on_drag_move(|| with_app(move |a| a.drag_move()));
-    ui.on_resize_start(|| with_app(move |a| a.drag_start(true)));
-    ui.on_resize_move(|| with_app(move |a| a.drag_move()));
     // settings
     ui.on_provider_picked(|i| with_app(move |a| a.provider_picked(i.max(0) as usize)));
     ui.on_key_edited(|_| with_app(move |a| a.key_edited()));
@@ -6129,7 +6195,6 @@ fn main() {
                 a.close_settings();
             }
             a.visible = false;
-            a.watched = None;
             a.tick_timer.stop();
         });
         slint::CloseRequestResponse::HideWindow
@@ -6143,7 +6208,7 @@ fn main() {
             log_err(&format!("hotkeys not registered: {:?}", a.hot_failed));
             let keys: Vec<String> = a.hot_failed.iter().map(|&i| a.cfg.hotkeys().get(i).to_string()).collect();
             let text = i18n::trf("Клавиши {keys} заняты другой программой (может, запущена вторая копия Nortex). Настройки → Клавиши", &[("keys", &keys.join(", "))]);
-            Timer::single_shot(Duration::from_millis(1500), move || with_app(move |a| a.flash_pill(&text)));
+            Timer::single_shot(Duration::from_millis(1500), move || with_app(move |a| a.note_card(2, &text)));
         }
         a.refresh_keys_ui();
         a.fill_news();
@@ -6163,11 +6228,7 @@ fn main() {
     TRAY_ITEMS.with(|t| *t.borrow_mut() = Some((open_item.clone(), settings_item.clone(), quit_item.clone())));
     let menu = Menu::new();
     let _ = menu.append_items(&[&open_item, &settings_item, &PredefinedMenuItem::separator(), &quit_item]);
-    let tray_image = image::load_from_memory(include_bytes!("../ui/icon.png"))
-        .map(|i| image::imageops::resize(&i.to_rgba8(), 32, 32, image::imageops::FilterType::Lanczos3))
-        .expect("embedded icon decodes");
-    let tray = tray_icon::Icon::from_rgba(tray_image.into_raw(), 32, 32)
-        .map_err(|e| e.to_string())
+    let tray = tray_icon(0, 0, (0, 0, 0))
         .and_then(|icon| {
             TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
@@ -6183,6 +6244,18 @@ fn main() {
         let mut a = app.borrow_mut();
         a.tray = tray;
         a.apply_tray();
+        // out of the arrow, to the clock: once for this program, Windows needs a moment to note the icon
+        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        if !a.cfg.hide_tray && a.cfg.tray_placed != exe && std::env::var("NORTEX_NO_TRAY_PLACE").is_err() {
+            Timer::single_shot(Duration::from_secs(3), move || {
+                with_app(move |a| {
+                    if native::tray_by_the_clock() {
+                        a.cfg.tray_placed = exe;
+                        a.save_now();
+                    }
+                })
+            });
+        }
     }
     let (open_id, settings_id, quit_id) = (open_item.id().clone(), settings_item.id().clone(), quit_item.id().clone());
 
@@ -6275,6 +6348,28 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::short_title;
+
+    #[test]
+    fn the_answer_first_then_a_line_and_the_rest() {
+        let kinds = |t: &str| super::App::blocks_of(t, "#6d5df6").iter().map(|b| b.kind).collect::<Vec<_>>();
+        assert_eq!(kinds("Кишинёв."), [7]);
+        assert_eq!(kinds("Кишинёв.\n\nЭто столица Молдовы."), [7, 0]);
+        let long = "Слова объяснения. ".repeat(12);
+        assert_eq!(kinds(&format!("x = 5\n\n{long}\n\n- раз\n- два")), [7, 8, 0, 2, 2]);
+    }
+
+    #[test]
+    fn the_like_of_the_short_on_the_screen() {
+        let b = |name: &str, y: i32| crate::screen::Elem { name: name.into(), role: "button", x: 900, y, w: 40, h: 40, on: None, more: String::new() };
+        let part = Some((0, 100, 1900, 1000));
+        let like = "поставить отметку \"Нравится\" (это видео понравилось 15 тысяч пользователям)";
+        let list = vec![b(like, -400), b("поставить отметку \"Не нравится\"", 500), b("Поставить отметку \"Нравится\" этому комментарию", 510), b(like, 440), b(like, 1500)];
+        let got = super::like_button(list, part).unwrap();
+        assert!(got.y == 440 && got.on.is_none());
+        assert_eq!(super::like_button(vec![b("Убрать отметку \"Нравится\"", 440)], part).and_then(|e| e.on), Some(true));
+        assert_eq!(super::like_button(vec![b("Unlike", 440)], part).and_then(|e| e.on), Some(true));
+        assert!(super::like_button(vec![b(like, 1500), b("Dislike this video", 440), b("Убрать отметку \"Не нравится\"", 440)], part).is_none());
+    }
 
     #[test]
     fn window_captions_lose_the_program_name() {
@@ -6409,7 +6504,7 @@ impl App {
 
     fn ear_off(&mut self) {
         self.ear_timer.stop();
-        self.mascot_hide();
+        self.dot_apply(0.0);
         system::stop_watch_output();
         if self.ear.take().is_some() {
             if let Some(t) = &self.tray {
@@ -6445,12 +6540,12 @@ impl App {
                 // no speech model yet: once a run, say where to get it
                 static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if local_stt::library() && !local_stt::available_now() && !TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    self.flash_pill("Слушаю. Для быстрого распознавания без интернета скачай модель: настройки → Помощник.");
+                    self.note_card(3, "Слушаю. Для быстрого распознавания без интернета скачай модель: настройки → Помощник.");
                 }
                 true
             }
             Err(e) => {
-                self.flash_pill(&e);
+                self.note_card(2, &e);
                 false
             }
         }
@@ -6498,6 +6593,7 @@ impl App {
 
     fn wake_record(&mut self, name: &str) {
         let name = name.trim().to_string();
+        local_stt::preload();
         let started = !name.is_empty() && self.ear_start(EarState::Learning { name: name.clone(), got: Vec::new() });
         if let Some(w) = self.wake_setup.as_ref().filter(|_| started) {
             w.set_recording(true);
@@ -6536,7 +6632,7 @@ impl App {
                 system::stop_watch_output();
                 self.keys_off_for_game = true;
                 self.register_hotkeys();
-                self.mascot_hide();
+                self.dot_apply(0.0);
             }
             None => {
                 crate::logging::trace("игра закрыта или свёрнута: прослушка снова работает");
@@ -6594,7 +6690,7 @@ impl App {
                 }
             }
             // the recording itself moves the mascot
-            return if busy { () } else { self.mascot_apply(0.0) };
+            return if busy { () } else { self.dot_apply(0.0) };
         }
         // a pause of 0.9 s ends a phrase said to the assistant (0.4 s while waiting for the name)
         ear.cut.pause = if matches!(ear.state, EarState::Request(..) | EarState::Open) { 45 } else { 20 };
@@ -6628,7 +6724,7 @@ impl App {
                 w.set_level(level);
             }
         } else {
-            self.mascot_apply(level);
+            self.dot_apply(level);
         }
         let Some(ear) = self.ear.as_mut() else { return };
         if let EarState::Request(p, since) = &ear.state {
@@ -6643,7 +6739,51 @@ impl App {
         }
     }
 
+    /// One of the five recordings of the name; `text`: what was recognised in it, when it could be.
+    fn name_said(&mut self, name: String, f: wake::Features, text: Option<String>) {
+        let Some(ear) = self.ear.as_mut() else { return };
+        let EarState::Learning { name: now, got } = &mut ear.state else { return };
+        if *now != name {
+            return; // another name is being recorded already
+        }
+        if let Some(t) = text.filter(|t| !name::near(t, &name, false)) {
+            let heard = t.trim().trim_end_matches(['.', '!', '?', ',']);
+            crate::logging::trace(&format!("запись имени «{name}»: услышал «{heard}» — не засчитано"));
+            let note = if heard.is_empty() { format!("Не расслышал. Скажи «{name}» ещё раз") } else { format!("Это «{heard}», а нужно «{name}». Скажи ещё раз") };
+            if let Some(w) = &self.wake_setup {
+                w.set_status(i18n::say(&note).into());
+            }
+            return;
+        }
+        got.push(f);
+        let count = got.len();
+        if count < wake::SAMPLES {
+            if let Some(w) = &self.wake_setup {
+                w.set_got(count as i32);
+                w.set_status(i18n::say(&format!("Ещё раз: «{name}» — {} из {}", count + 1, wake::SAMPLES)).into());
+            }
+            return;
+        }
+        let profile = wake::Profile::new(name.clone(), std::mem::take(got));
+        if let Err(e) = profile.save(&config::data_dir()) {
+            log_err(&format!("wake profile: {e}"));
+        }
+        ear.state = EarState::Waiting(Some(profile));
+        // the name recorded: listening by the name is on from now on
+        self.cfg.voice_name = true;
+        self.save_now();
+        self.wake_setup_close();
+        if self.ui().get_settings_open() {
+            self.fill_voice_ui();
+        }
+        self.note_card(3, &format!("Готово. Скажи «{name}» и говори"));
+    }
+
     fn ear_phrase(&mut self, sound: Vec<i16>) {
+        // a sniff, a sigh, a rustle: no voice, whatever it looks like in words ("Угу", "А?")
+        if sound.len() < voice::RATE as usize * 4 && !wake::has_voice(&sound) {
+            return crate::logging::trace(&format!("звук {:.1} с без голоса — пропущен", sound.len() as f32 / voice::RATE as f32));
+        }
         // "да" is short: too short for the usual "is it speech" check
         let confirming = self.asking();
         // while Whisper listens to it: the connection kept, the window read
@@ -6657,34 +6797,21 @@ impl App {
         }
         let Some(ear) = self.ear.as_mut() else { return };
         match &mut ear.state {
-            EarState::Learning { name, got } => {
+            EarState::Learning { name, .. } => {
                 let f = wake::features(&sound);
-                // a cough or a click: too short or too long for a name
-                if !(20..=200).contains(&f.len()) {
+                // a cough or a click: too short or too long for a name; a sniff: no voice in it
+                if !(20..=200).contains(&f.len()) || !wake::has_voice(&sound) {
                     return;
                 }
-                got.push(f);
-                let (name, count) = (name.clone(), got.len());
-                if count < wake::SAMPLES {
-                    if let Some(w) = &self.wake_setup {
-                        w.set_got(count as i32);
-                        w.set_status(i18n::say(&format!("Ещё раз: «{name}» — {} из {}", count + 1, wake::SAMPLES)).into());
-                    }
-                    return;
+                let name = name.clone();
+                // is it the name at all, or some other word? Told on the computer; without that nobody checks
+                if !local_stt::available() {
+                    return self.name_said(name, f, None);
                 }
-                let profile = wake::Profile::new(name.clone(), std::mem::take(got));
-                if let Err(e) = profile.save(&config::data_dir()) {
-                    log_err(&format!("wake profile: {e}"));
-                }
-                ear.state = EarState::Waiting(Some(profile));
-                // the name recorded: listening by the name is on from now on
-                self.cfg.voice_name = true;
-                self.save_now();
-                self.wake_setup_close();
-                if self.ui().get_settings_open() {
-                    self.fill_voice_ui();
-                }
-                self.flash_pill(&format!("Готово. Скажи «{name}» и говори"));
+                std::thread::spawn(move || {
+                    let text = local_stt::transcribe(&sound).and_then(|r| r.ok());
+                    let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.name_said(name, f, text)));
+                });
             }
             // the words tell the name (recognised here, on the computer), the recordings only help
             EarState::Waiting(p) if local_stt::available() => {
@@ -6823,8 +6950,9 @@ impl App {
         if let Some(h) = hit.filter(|h| h.strong() || by_voice || command::asks(&h.rest) || command::parse_all(&h.rest).is_some()) {
             return self.ear_named(h.rest);
         }
-        // the owner's recordings say it is the name, the words do not: the rest of the sound is the request
-        if let Some((true, cut)) = voice {
+        // the owner's recordings say it is the name, the words are only near it: the rest of the sound is the
+        // request. The recordings alone are not enough: a short name is like many other sounds
+        if let Some((true, cut)) = voice.filter(|_| name::near(&text, &ear.name, playing)) {
             let rest = sound[cut..].to_vec();
             return if voice::is_silent(&rest) { self.ear_named(String::new()) } else { self.voice_from_ear(rest) };
         }
@@ -6855,7 +6983,7 @@ impl App {
         thread_local!(static AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) });
         if AT.get().is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
             AT.set(Some(Instant::now()));
-            self.flash_pill(text);
+            self.note_card(3, text);
         }
     }
 
@@ -6948,90 +7076,46 @@ impl App {
         self.memory.look.card_xy = Some((x, y));
     }
 
-    /// The mascot by the pointer: shown only while it hears the user or works the words out.
-    fn mascot_show(&mut self) {
-        if self.ear_dot.is_none() {
-            let Ok(d) = EarDot::new() else { return log_err("mascot window") };
-            d.global::<Theme>().set_dark(self.dark);
-            self.ear_dot = Some(d);
-        }
-        self.dot_look();
-        let Some(d) = &self.ear_dot else { return };
-        if !d.window().is_visible() {
-            // at the pointer from the first moment: Windows has no window to move yet
-            let (cx, cy) = native::cursor_pos();
-            let m = (16.0 * d.window().scale_factor()) as i32;
-            d.window().set_position(slint::PhysicalPosition::new(cx + m, cy + m));
-            let _ = d.show();
-            // the pointer is followed only while there is something to show
-            self.mascot_timer.start(TimerMode::Repeated, Duration::from_millis(33), || with_app(move |a| a.mascot_follow()));
-            self.raise_soon();
-        }
-        self.place_ear_dot();
-    }
-
-    fn mascot_hide(&mut self) {
-        self.mascot_timer.stop();
-        if let Some(d) = self.ear_dot.as_ref().filter(|d| d.window().is_visible()) {
-            let _ = d.hide();
+    /// The icon by the clock: 1 listening, 2 hears the user, 3 working, 4 done; None: nothing goes on.
+    fn dot_state(&self) -> Option<i32> {
+        if let Some(s) = self.facts().mascot() {
+            Some(s)
+        } else if self.work_since.is_some() || self.task_bg.is_some() || study::running() {
+            Some(3)
+        } else if self.done_at.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
+            Some(4)
+        } else {
+            self.ear.as_ref().filter(|e| !matches!(e.state, EarState::Learning { .. })).map(|_| 1)
         }
     }
 
-    fn mascot_follow(&mut self) {
-        if self.facts().mascot().is_none() && self.mascot_seen.elapsed() > Duration::from_millis(700) {
-            self.mascot_hide();
-            return self.guide_sync();
+    /// The program's icon by the clock tells what goes on: the assistant's only sign while all goes well.
+    fn dot_apply(&mut self, level: f32) {
+        let state = self.dot_state().filter(|_| !command::GAMING.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(0);
+        if state != 0 {
+            // follows the work from here on
+            self.guard_start();
         }
-        // a tooltip or somebody's window over it: up again at once
-        self.mascot_steps = self.mascot_steps.wrapping_add(1);
-        if self.mascot_steps % 3 == 0 {
-            self.keep_on_top();
-        }
-        self.place_ear_dot();
-    }
-
-    fn place_ear_dot(&mut self) {
-        let Some(d) = self.ear_dot.as_ref().filter(|d| d.window().is_visible()) else { return };
-        let Some(h) = hwnd_of(d.window()) else { return };
-        // clicks go through it, and it never takes the focus
-        native::overlay_style(h, true);
-        let (cx, cy) = native::cursor_pos();
-        let wa = native::work_area_at(cx, cy);
-        let scale = d.window().scale_factor();
-        let zoom = self.memory.look.dot_zoom.clamp(0.6, 3.0);
-        let (w, ht) = (((34.0 * zoom + 66.0) * scale) as i32, ((34.0 * zoom + 14.0) * scale) as i32);
-        let m = (16.0 * scale) as i32;
-        let (x, y) = match self.memory.look.dot_place {
-            // a place of its own, chosen by voice: a corner or an edge of the screen
-            Some((px, py)) => {
-                let x = match px {
-                    -1 => wa.0 + m,
-                    1 => wa.0 + wa.2 - w - m,
-                    _ => wa.0 + (wa.2 - w) / 2,
-                };
-                let y = match py {
-                    -1 => wa.1 + m,
-                    0 => wa.1 + (wa.3 - ht) / 2,
-                    _ => wa.1 + wa.3 - ht - m,
-                };
-                (x, y)
-            }
-            // by the pointer; on its other side near the edge of the screen
-            None => {
-                let x = if cx + m + w > wa.0 + wa.2 { cx - w - m / 2 } else { cx + m };
-                let y = if cy + m + ht > wa.1 + wa.3 { cy - ht - m / 2 } else { cy + m };
-                (x, y)
-            }
+        let step = match state {
+            2 => (level * 1.6 * 3.0).clamp(0.0, 3.0) as u8,
+            3 => (self.work_since.unwrap_or(self.shown_at).elapsed().as_millis() / 400 % 2) as u8 * 3,
+            _ => 0,
         };
-        native::set_window_rect(h, x, y, w as u32, ht as u32);
-    }
-
-    fn dot_look(&mut self) {
-        let Some(d) = &self.ear_dot else { return };
-        d.set_tint(parse_color(&self.memory.look.dot_color).unwrap_or(if self.dark { slint::Color::from_rgb_u8(169, 157, 255) } else { slint::Color::from_rgb_u8(107, 92, 240) }));
-        d.set_zoom(self.memory.look.dot_zoom.clamp(0.6, 3.0));
-        d.set_kind(self.cfg.mascot() as i32);
-        d.set_quiet(self.cfg.overlay_mode);
+        if self.tray_look == (state, step) {
+            return;
+        }
+        let done = state == 4 && self.tray_look.0 != 4;
+        self.tray_look = (state, step);
+        let tint = parse_color(&self.memory.look.dot_color).unwrap_or(slint::Color::from_rgb_u8(150, 134, 255));
+        let Some(t) = &self.tray else { return };
+        if let Err(e) = tray_icon(state, step, (tint.red(), tint.green(), tint.blue())).and_then(|i| t.set_icon(Some(i)).map_err(|e| e.to_string())) {
+            log_err(&format!("tray icon: {e}"));
+        }
+        // with the mouse on it: what was done last
+        if done && !self.last_card.0.is_empty() {
+            let last: String = i18n::say(&self.last_card.0).replace('\n', " ").chars().take(90).collect();
+            let _ = t.set_tooltip(Some(format!("Nortex Assist · {last}")));
+        }
     }
 
     /// What goes on now, as `flow` wants to know it.
@@ -7052,32 +7136,7 @@ impl App {
             open: ear.is_some_and(|e| matches!(e.state, EarState::Open) || e.follow.is_some_and(|(until, left)| left > 0 && now < until)),
             playing: system::output_recent(1200),
             speech_ms: ear.map_or(0, |e| e.cut.speech_ms()),
-            shown: self.card_visible() || !self.ink.is_empty() || self.labels.is_some() || self.task_win.as_ref().is_some_and(|w| w.window().is_visible()),
-        }
-    }
-
-    /// The mascot by the pointer: there only while it hears the user or works the words out.
-    fn mascot_apply(&mut self, level: f32) {
-        let want = self.facts().mascot();
-        if want.is_some() {
-            self.mascot_seen = Instant::now();
-        }
-        // a pause between two words does not make it blink; one mascot on the screen at a time
-        let by_voice = self.voice.is_some() || self.ear_busy.is_some();
-        let lingers = self.mascot_seen.elapsed() < Duration::from_millis(700);
-        if !by_voice && (!lingers || self.card_visible()) {
-            return self.mascot_hide();
-        }
-        if want.is_none() && !lingers {
-            return self.mascot_hide();
-        }
-        self.mascot_show();
-        self.guide_sync();
-        if let Some(d) = &self.ear_dot {
-            if let Some(state) = want {
-                d.set_state(state);
-            }
-            d.set_level(level);
+            shown: self.card_visible() || !self.ink.is_empty() || self.labels.is_some(),
         }
     }
 
@@ -7133,16 +7192,16 @@ impl App {
             }
             None => {}
         }
-        // nothing to say, but it is still by the pointer: away with it
-        if f.mascot().is_none() && self.mascot_seen.elapsed() > Duration::from_millis(900) {
-            self.mascot_hide();
+        // the loudness comes with the sound itself (`dot_apply` from the recording)
+        if self.tray_look.0 != 2 || self.facts().mascot() != Some(2) {
+            self.dot_apply(0.0);
         }
         self.keep_on_top();
         if self.contested.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) {
             self.contested = None;
             self.guard_timer.set_interval(Duration::from_millis(200));
         }
-        if self.facts().quiet() && !self.ear_dot.as_ref().is_some_and(|d| d.window().is_visible()) {
+        if self.facts().quiet() && self.dot_state().is_none() {
             self.guard_timer.stop();
         }
     }
@@ -7159,9 +7218,7 @@ impl App {
         ours.extend(self.labels_win.as_ref().and_then(|w| shown(w.window())).map(|h| (h, true)));
         ours.extend(self.ink_closes.iter().filter_map(|w| shown(w.window())).map(|h| (h, false)));
         ours.extend(self.ink_clear.as_ref().and_then(|w| shown(w.window())).map(|h| (h, false)));
-        ours.extend(self.task_win.as_ref().and_then(|w| shown(w.window())).map(|h| (h, false)));
         ours.extend(self.pill.as_ref().and_then(|w| shown(w.window())).map(|h| (h, false)));
-        ours.extend(self.ear_dot.as_ref().and_then(|w| shown(w.window())).map(|h| (h, true)));
         for &(h, through) in &ours {
             native::overlay_style(h, through);
         }
@@ -7179,20 +7236,10 @@ impl App {
         }
     }
 
-    fn mascot_wake(&mut self) {
-        if command::GAMING.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        self.mascot_seen = Instant::now();
-        self.mascot_show();
-        self.guide_sync();
-    }
-
     /// The mascot by a drawing stands there only while it is nowhere else.
     fn guide_sync(&self) {
         let Some(w) = &self.ink_win else { return };
-        let elsewhere = self.card_visible() || self.ear_dot.as_ref().is_some_and(|d| d.window().is_visible());
-        w.set_guide(self.ink_guide && !elsewhere && !self.cfg.overlay_mode);
+        w.set_guide(self.ink_guide && !self.card_visible() && !self.cfg.overlay_mode);
     }
 
     /// "Фон синим", "фон прозрачнее", "букву эн красной", "верни всё по умолчанию".
@@ -7212,19 +7259,7 @@ impl App {
                 look.dot_color = col;
                 "Значок перекрасил".to_string()
             }
-            L::DotSize(k) => {
-                look.dot_zoom = match k {
-                    0 => 1.0,
-                    1 => (look.dot_zoom * 1.3).min(3.0),
-                    _ => (look.dot_zoom / 1.3).max(0.6),
-                };
-                "Значок теперь такой".to_string()
-            }
-            L::DotPlace(where_) => {
-                look.dot_place = if where_.is_empty() { None } else { memory::place_of(&where_, look.dot_place.unwrap_or((0, 1))) };
-                look.dot_xy = None;
-                if where_.is_empty() { "Встал на место" } else { "Я здесь" }.to_string()
-            }
+            L::DotSize(_) | L::DotPlace(_) => return self.live(3, "Мой значок стоит у часов, размер задаёт Windows"),
             L::Reset => {
                 *look = memory::Look::default();
                 "Всё как по умолчанию".to_string()
@@ -7232,10 +7267,6 @@ impl App {
         };
         self.memory.save();
         self.acted(said, &format!("поменял вид: {note}"));
-        // the mascot itself, for a look at what changed
-        if ["Значок", "Я здесь", "Встал"].iter().any(|p| note.starts_with(p)) {
-            self.mascot_wake();
-        }
         self.reshow_card(&note);
     }
 
@@ -7365,8 +7396,7 @@ impl App {
         self.card_task = true;
         self.acted(said, "делаю эту задачу в фоне (Claude Code), результат будет позже");
         self.task_bg = Some(said.to_string());
-        self.task_files.clear();
-        self.task_begin(session.clone(), task);
+        self.task_id = Some(session.clone());
         std::thread::spawn(move || {
             let res = command::run_task(&task_text, &model, &session);
             let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.task_finished(session, said_s, res)));
@@ -7375,24 +7405,14 @@ impl App {
 
     /// The background task is over: its result on the card, its files remembered for "открой его".
     fn task_finished(&mut self, session: String, said: String, res: Result<String, String>) {
-        let ours = self.task_watch.as_ref().is_some_and(|w| w.id == session);
-        if ours {
-            // the last lines of its record (the files it wrote) before the watch stops
-            self.task_tick();
-            self.task_watch = None;
-            self.task_timer.stop();
+        if self.task_id.as_deref() == Some(&session) {
+            self.task_id = None;
             self.task_bg = None;
-            if let Some(w) = &self.task_win {
-                let _ = w.hide();
-            }
-            self.task_state.1.clear();
         }
         match res {
             Ok(text) => {
                 let (words, mut made) = command::task_files(&text);
-                if ours {
-                    made.extend(self.task_files.drain(..));
-                }
+                made.extend(claudewatch::files_of(&session));
                 let made: Vec<std::path::PathBuf> = made.into_iter().filter(|p| p.is_file()).fold(Vec::new(), |mut v, p| {
                     if !v.contains(&p) {
                         v.push(p);
@@ -7473,6 +7493,12 @@ impl App {
         if let Some(h) = name::find(&text, &ear.name, false).filter(|h| h.strong() || command::asks(&h.rest) || command::parse_all(&h.rest).is_some()) {
             return self.ear_named(h.rest);
         }
+        // "Угу", "А?", "Okay" without the name: a sound of the room. It is an answer only to "да или нет?"
+        // or, a plain "да", to the assistant's own question
+        let asked = self.asked.is_some_and(|t| t.elapsed() < Duration::from_secs(90));
+        if !self.asking() && command::is_noise(&text) && !(asked && command::normalize(&text) == "да") {
+            return crate::logging::trace(&format!("ФРАЗА «{text}» — просто звук, пропущена"));
+        }
         let text = self.own_words(text);
         self.voice_by_key = false;
         if self.chain_words(&text) {
@@ -7502,9 +7528,10 @@ impl App {
     fn reshow_card(&mut self, fallback: &str) {
         let (text, state, heard) = self.last_card.clone();
         if text.is_empty() || state == 0 {
-            return self.live(1, fallback);
+            return self.live(3, fallback);
         }
-        self.put_card(state, &text, &heard);
+        // its new look is what the user wants to see
+        self.put_card(state.max(2), &text, &heard);
         self.card_timer(8);
     }
 
@@ -7872,116 +7899,6 @@ impl App {
         });
     }
 
-    // ---------- Claude Code, told about ----------
-
-    fn task_begin(&mut self, session: String, what: &str) {
-        self.task_watch = Some(claudewatch::Watch::new(session));
-        self.task_lines.clear();
-        self.task_quiet = None;
-        self.task_show(0, "запускается", &format!("Задача: {what}"));
-        self.task_timer.start(TimerMode::Repeated, Duration::from_millis(900), || with_app(move |a| a.task_tick()));
-    }
-
-    fn task_tick(&mut self) {
-        let Some(w) = &mut self.task_watch else { return self.task_timer.stop() };
-        let events = w.poll();
-        let waiting = w.waiting_for_user().map(String::from);
-        for e in events {
-            self.task_quiet = None;
-            match e {
-                claudewatch::Event::Step(s) => {
-                    self.task_lines.push(format!("→ {s}"));
-                    self.task_state = (0, "работает".into());
-                    // a background task: what Claude does now, on the card at the bottom
-                    if self.task_bg.is_some() && !self.busy_for_user() && (self.card_task || !self.card_visible()) {
-                        let heard = self.task_bg.clone().unwrap_or_default();
-                        self.live_heard = Some((heard, Instant::now()));
-                        self.live(0, &format!("Claude: {s}"));
-                        self.card_task = true;
-                    }
-                }
-                claudewatch::Event::Says(t) => {
-                    self.task_lines.push(t);
-                    self.task_state = (0, "работает".into());
-                }
-                claudewatch::Event::Done(t) => {
-                    if !t.is_empty() {
-                        self.task_lines.push(t);
-                    }
-                    self.task_state = (2, "закончил · ждёт следующего".into());
-                    self.task_quiet = Some(Instant::now());
-                }
-                claudewatch::Event::File(f) => self.task_files.push(f.into()),
-            }
-        }
-        // in the background nobody is asked: a step without a result is just a long one
-        if let Some(step) = waiting.filter(|_| self.task_bg.is_none()) {
-            self.task_state = (1, "ждёт твоего разрешения".into());
-            if self.task_lines.last().map(|l| !l.starts_with('⚠')).unwrap_or(true) {
-                self.task_lines.push(format!("⚠ Разреши в окне Claude Code: {step}"));
-            }
-        }
-        if self.task_lines.len() > 6 {
-            let cut = self.task_lines.len() - 6;
-            self.task_lines.drain(..cut);
-        }
-        let (state, status) = self.task_state.clone();
-        if !status.is_empty() {
-            let body = self.task_lines.join("\n");
-            self.task_show(state, &status, &body);
-        }
-        // finished and quiet for a while: the card goes, the session is still listened to
-        if self.task_quiet.is_some_and(|t| t.elapsed() > Duration::from_secs(25)) {
-            if let Some(w) = &self.task_win {
-                let _ = w.hide();
-            }
-            self.task_state.1.clear();
-        }
-    }
-
-    fn task_show(&mut self, state: i32, status: &str, body: &str) {
-        // a background task shows only its result, on the card
-        if self.task_bg.is_some() {
-            return;
-        }
-        if self.task_win.is_none() {
-            match TaskCard::new() {
-                Ok(w) => {
-                    w.on_dismiss(|| {
-                        let _ = slint::invoke_from_event_loop(|| {
-                            with_app(move |a| {
-                                if let Some(w) = &a.task_win {
-                                    let _ = w.hide();
-                                }
-                                a.task_state.1.clear();
-                            })
-                        });
-                    });
-                    let t = w.global::<Theme>();
-                    t.set_dark(self.dark);
-                    set_custom_theme(&t, self.cfg.custom_rgb());
-                    t.set_accent_name(self.cfg.accent().into());
-                    self.task_win = Some(w);
-                }
-                Err(e) => return log_err(&format!("task card: {e}")),
-            }
-        }
-        let Some(w) = &self.task_win else { return };
-        w.set_state(state);
-        w.set_status(i18n::say(status).into());
-        w.set_body_text(i18n::say(body).into());
-        let _ = w.show();
-        if let Some(h) = hwnd_of(w.window()) {
-            native::overlay_style(h, false);
-            let (cx, cy) = native::cursor_pos();
-            let wa = native::work_area_at(cx, cy);
-            let scale = w.window().scale_factor();
-            let (ww, hh) = ((360.0 * scale) as u32, (w.window().size().height as f32).max(80.0 * scale) as u32);
-            let margin = (20.0 * scale) as i32;
-            native::set_window_rect(h, wa.0 + wa.2 - ww as i32 - margin, wa.1 + wa.3 - hh as i32 - margin, ww, hh);
-        }
-    }
-
     /// Voice commands as said: remembered for "повтори", then carried out in turn.
     fn run_voice(&mut self, cmds: Vec<command::Cmd>, said: &str, from_list: bool) {
         use command::Cmd;
@@ -8060,7 +7977,7 @@ impl App {
         std::thread::spawn(move || {
             let _busy = busy;
             let elems = screen::elements(fg);
-            let found = like_button(elems);
+            let found = like_button(elems, screen_part(fg));
             let _ = slint::invoke_from_event_loop(move || {
                 with_app(move |a| match found {
                     Some(e) if e.on == Some(true) => a.live(1, "Лайк уже стоит"),
@@ -8108,7 +8025,7 @@ impl App {
                 std::thread::spawn(move || {
                     command::press(&[phrases::VK_ALT, 0x25], 1);
                     std::thread::sleep(Duration::from_millis(1800));
-                    let _ = slint::invoke_from_event_loop(move || with_app(move |a| if a.chain_id == id { a.press_again(id, step, rest, said) }));
+                    let _ = slint::invoke_from_event_loop(move || with_app(move |a| if a.chain_id == id { a.press_again(id, step, rest, said, false) }));
                 });
                 return;
             }
@@ -8116,7 +8033,7 @@ impl App {
             _ => {
                 // a click that did nothing: the button pressed another way, without the mouse
                 if !again && matches!(step, command::Cmd::ClickAt { how: 0, risky: false, .. }) {
-                    return self.press_again(id, step, rest, said);
+                    return self.press_again(id, step, rest, said, true);
                 }
                 proof::nothing_came(&step)
             }
@@ -8136,12 +8053,19 @@ impl App {
     }
 
     /// The same button through Windows itself: the mouse may have missed it or been covered.
-    fn press_again(&mut self, id: u64, step: command::Cmd, rest: Vec<command::Cmd>, said: String) {
+    fn press_again(&mut self, id: u64, step: command::Cmd, rest: Vec<command::Cmd>, said: String, pressed_once: bool) {
         let command::Cmd::ClickAt { x, y, name, .. } = step.clone() else { return };
         let settle = !rest.is_empty() || self.goal.as_ref().is_some_and(|g| g.more);
         std::thread::spawn(move || {
             let before = proof::mark(&step);
             let fg = screen::foreground();
+            // a like is called another way once it is put ("… 15 тысяч", "убрать отметку"): a button that is
+            // no longer there by its name has worked, and a second press would take it back
+            if pressed_once && !name.is_empty() && screen::under(x, y, &name) == Some(false) && !screen::elements(fg).iter().any(|e| e.name == name && (e.x - x).abs() < 80 && (e.y - y).abs() < 80) {
+                crate::logging::trace(&format!("  «{name}» уже называется иначе: нажалась"));
+                let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.step_after(id, step, rest, said, proof::Outcome::Came, true)));
+                return;
+            }
             let pressed = !name.is_empty() && screen::uia_do(fg, &name, "", (x, y), screen::Uia::Press);
             crate::logging::trace(&format!("  «{name}» ещё раз, без мыши: {}", if pressed { "нажато" } else { "не нашлась" }));
             if !pressed {
@@ -8320,7 +8244,7 @@ impl App {
                 },
                 Cmd::Full(on) => Ok(Some(full_screen(*on))),
                 // pressed as a step of this very chain; already there or not found: `like` says so
-                Cmd::Like => Ok(like_button(screen::elements(screen::foreground())).filter(|e| e.on != Some(true)).map(|e| Cmd::ClickAt { x: e.x, y: e.y, name: e.name, how: 0, risky: false })),
+                Cmd::Like => Ok(like_button(screen::elements(screen::foreground()), screen_part(screen::foreground())).filter(|e| e.on != Some(true)).map(|e| Cmd::ClickAt { x: e.x, y: e.y, name: e.name, how: 0, risky: false })),
                 Cmd::Skip => {
                     let elems = screen::elements(screen::foreground());
                     let own = elems.iter().find(|e| ["button", "link"].contains(&e.role) && ["пропустить", "skip"].iter().any(|w| e.name.to_lowercase().starts_with(w)) && !e.name.to_lowercase().contains("навигац") && !e.name.to_lowercase().contains("navigation"));
@@ -8845,7 +8769,7 @@ fn step_words(c: &command::Cmd) -> String {
         Cmd::Close(n) => format!("закрыть {n}"),
         Cmd::PlaySc(q) => format!("включить «{q}» на SoundCloud"),
         Cmd::Similar | Cmd::SimilarTo { .. } => "включить похожее".into(),
-        Cmd::CloseOthers => "закрыть остальные вкладки".into(),
+        Cmd::CloseOthers(_) => "закрыть остальные вкладки".into(),
         Cmd::MouseCenter => "поставить курсор в центр".into(),
         Cmd::Project { .. } => "открыть проект".into(),
         Cmd::Volume { set: Some(v), .. } => format!("громкость {v}%"),
@@ -8861,15 +8785,37 @@ fn step_words(c: &command::Cmd) -> String {
 /// The voice helper is switched on (for the search in the settings).
 static HELPER_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn like_button(elems: Vec<screen::Elem>) -> Option<screen::Elem> {
-    elems.into_iter().filter(|e| e.role == "button" || e.role == "check").find(|e| {
+/// "Решил 7 вопросов: 1. A; …" → "Тест решён, ответов: 7": how many is seen at once when some were skipped.
+fn solved(text: &str) -> String {
+    let n = text.strip_prefix("Решил ").and_then(|t| t.split(' ').next()).filter(|n| n.chars().all(|c| c.is_ascii_digit()));
+    n.map_or("Тест решён".to_string(), |n| format!("Тест решён, ответов: {n}"))
+}
+
+fn like_button(elems: Vec<screen::Elem>, part: Option<(i32, i32, i32, i32)>) -> Option<screen::Elem> {
+    // the shorts above and below the one on the screen have buttons of their own
+    let seen = |e: &screen::Elem| part.is_none_or(|(l, t, r, b)| e.x > l && e.x < r && e.y > t && e.y < b);
+    elems.into_iter().filter(|e| (e.role == "button" || e.role == "check") && seen(e)).find_map(|mut e| {
         let n = e.name.to_lowercase();
-        (n.contains("нравится") || n.starts_with("like") || n.contains("like this")) && !n.contains("не нравится") && !n.contains("dislike")
+        let comment = n.contains("комментари") || n.contains("comment");
+        let set = n.starts_with("убрать отметку") || n.starts_with("unlike") || n.starts_with("remove like");
+        let like = (n.contains("нравится") || n.starts_with("like") || n.contains("like this")) && !n.contains("не нравится") && !n.contains("dislike");
+        if set && !n.contains("не нравится") {
+            e.on = Some(true);
+        }
+        ((like || e.on == Some(true) && set) && !comment).then_some(e)
     })
 }
 
+/// Left, top, right, bottom of the page in the browser, or of the window, no further than the screen.
+fn screen_part(h: isize) -> Option<(i32, i32, i32, i32)> {
+    let page = if proof::in_browser(h) { tabs::page_area(h) } else { None };
+    let (l, t, r, b) = page.or_else(|| native::window_rect(h).map(|(x, y, w, h)| (x, y, x + w as i32, y + h as i32)))?;
+    let wa = native::work_area_at((l + r) / 2, (t + b) / 2);
+    Some((l.max(wa.0), t.max(wa.1), r.min(wa.0 + wa.2), b.min(wa.1 + wa.3)))
+}
+
 fn is_problem(text: &str) -> bool {
-    ["Не ", "Нет ", "Ошибка", "Сначала", "Пока нечего", "В этом окне", "Ты двигал", "Ты взял", "Браузер не", "Лимит", "Windows не", "Номера"].iter().any(|p| text.starts_with(p))
+    ["Не ", "Нет ", "Ошибка", "Сначала", "Пока нечего", "Нечего", "Память и так", "В этом окне", "Ты двигал", "Ты взял", "Браузер не", "Лимит", "Windows не", "Номера"].iter().any(|p| text.starts_with(p))
 }
 
 fn parse_color(hex: &str) -> Option<slint::Color> {

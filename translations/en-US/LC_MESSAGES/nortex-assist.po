@@ -426,12 +426,6 @@ msgstr "on any text"
 msgid "Продолжить"
 msgstr "Continue"
 
-msgid "Свернуть"
-msgstr "Less"
-
-msgid "Подробнее…"
-msgstr "More…"
-
 msgid "Хороший ответ: отмечу в истории"
 msgstr "Good answer: I'll mark it in the history"
 
@@ -570,8 +564,8 @@ msgstr " s"
 msgid "маскот"
 msgstr "mascot"
 
-msgid "Выбери, кто тебе помогает: слушает у курсора, отвечает внизу и показывает на экране."
-msgstr "Choose who helps you: it sits in the chat and listens by the pointer."
+msgid "Выбери, кто тебе помогает: отвечает на карточке, показывает на экране и сидит в чате."
+msgstr "Choose who helps you: answers on the card, points things out on the screen and sits in the chat."
 
 msgid "клавиша в браузере"
 msgstr "a key in the browser"
@@ -770,3 +764,12 @@ msgstr "Voice commands"
 
 msgid "держи правый Shift и говори · можно включить позже"
 msgstr "hold the right Shift and speak · can be switched on later"
+
+msgid "Показать экран"
+msgstr "Show screen"
+
+msgid "Снимок экрана к вопросу"
+msgstr "Attach a screenshot to the question"
+
+msgid "Ещё картинки в Google"
+msgstr "More pictures on Google"

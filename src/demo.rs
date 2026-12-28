@@ -1,7 +1,7 @@
 //! Debug builds only: scenes for screenshots of the window (NORTEX_DEMO_OUT=<dir>).
 //! Run with NORTEX_DATA_DIR (own data folder) and NORTEX_NO_HOTKEYS: nothing of the user's is used.
 
-use super::{ink, with_app, Answer, App, Composer, EarDot, Theme, APP};
+use super::{ink, with_app, Answer, App, Composer, Theme, APP};
 use slint::{ComponentHandle, Timer};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -38,7 +38,6 @@ fn answer(q: &str, text: &str, open: bool) -> Answer {
         is_error: false,
         record_q: Some(q.into()),
         question: q.into(),
-        shots: 0,
         note: String::new(),
         action: String::new(),
         open,
@@ -182,12 +181,18 @@ pub fn run(out: PathBuf) {
         })
     }));
     if want("1") {
-        // the empty window, three sizes and the old one for comparison
-        for (name, w, h) in [("1-empty-380x220.png", 380.0, 220.0), ("1-empty-420x300.png", 420.0, 300.0)] {
-            at(300, Box::new(move || size(w, h)));
-            at(500, shot(name));
-        }
-        at(100, Box::new(|| size(380.0, 220.0)));
+        // the empty window, a long question being typed, the list of services
+        at(600, shot("1-empty.png"));
+        at(100, Box::new(|| with_app(|a| a.ui().set_composer_text("Объясни простыми словами, почему небо голубое, а закат красный, и что изменилось бы, если бы атмосфера Земли была вдвое плотнее, чем сейчас".into()))));
+        at(500, shot("1-typed.png"));
+        at(100, Box::new(|| with_app(|a| { a.ui().set_composer_text("".into()); a.ui().set_demo_mode_menu(true) })));
+        let o = out.clone();
+        at(1500, Box::new(move || with_app(move |a| {
+            if let Some(b) = a.menu_win.as_ref().and_then(|m| m.window().take_snapshot().ok()) {
+                let _ = image::RgbaImage::from_raw(b.width(), b.height(), b.as_bytes().to_vec()).map(|i| i.save(o.join("1-menu.png")));
+            }
+        })));
+        at(100, Box::new(|| with_app(|a| a.ui().set_demo_mode_menu(false))));
     }
     if want("2") {
         at(300, Box::new(|| {
@@ -200,15 +205,12 @@ pub fn run(out: PathBuf) {
                 a.render();
             })
         }));
-        for (name, w, h) in [("2-answer-380x220.png", 380.0, 220.0), ("2-answer-300x420.png", 300.0, 420.0), ("2-answer-380x420.png", 380.0, 420.0)] {
-            at(300, Box::new(move || size(w, h)));
-            at(500, shot(name));
-        }
-        at(100, Box::new(|| with_app(move |a| { a.ui().set_demo_hover(true); a.toggle_more(0) })));
+        at(700, shot("2-answer.png"));
+        at(100, Box::new(|| with_app(move |a| { a.ui().set_demo_hover(true) })));
         at(400, shot("2-answer-more.png"));
         at(100, Box::new(|| with_app(move |a| a.ui().set_copied(0))));
         at(400, shot("2-answer-copied.png"));
-        at(100, Box::new(|| { with_app(move |a| a.ui().set_copied(-1)); size(380.0, 220.0) }));
+        at(100, Box::new(|| with_app(move |a| a.ui().set_copied(-1))));
     }
     if want("3") {
         // a dialog: the older turn folded, Gemini answered instead of Groq
@@ -299,7 +301,6 @@ pub fn run(out: PathBuf) {
             a.apply_theme();
             a.close_settings();
         })));
-        at(200, Box::new(|| size(380.0, 220.0)));
     }
     if want("15") {
         // a real pointer inside the window: the panel over an answer, "Подробнее", the settings' hints
@@ -335,7 +336,6 @@ pub fn run(out: PathBuf) {
             at(50, Box::new(move || mouse(60.0, y, false)));
         }
         at(300, shot("15-more-pointed.png"));
-        at(50, Box::new(|| with_app(move |a| a.toggle_more(0))));
         at(500, shot("15-opened.png"));
         at(50, Box::new(|| with_app(move |a| a.open_settings())));
         at(500, Box::new(|| mouse(400.0, 430.0, false)));
@@ -351,11 +351,9 @@ pub fn run(out: PathBuf) {
             let out = out.join("16-voice.txt");
             let what = what.to_string();
             with_app(move |a| {
-                let dot = a.ear_dot.as_ref().is_some_and(|d| d.window().is_visible());
-                let at = a.ear_dot.as_ref().and_then(|d| crate::hwnd_of(d.window())).and_then(crate::native::window_rect);
                 let line = format!(
-                    "{what}: mascot {dot} {at:?} cursor {:?}, follow timer {}, card {} «{}», drawings {}, esc taken {}, keyboard watched {}\n",
-                    crate::native::cursor_pos(), a.mascot_timer.running(), a.card_visible(), a.last_card.0, a.ink.len(), a.esc_hotkey.is_some(), crate::command::watching()
+                    "{what}: tray {:?} cursor {:?}, follow timer {}, card {} «{}», drawings {}, esc taken {}, keyboard watched {}\n",
+                    a.tray_look, crate::native::cursor_pos(), a.guard_timer.running(), a.card_visible(), a.last_card.0, a.ink.len(), a.esc_hotkey.is_some(), crate::command::watching()
                 );
                 let old = std::fs::read_to_string(&out).unwrap_or_default();
                 let _ = std::fs::write(&out, old + &line);
@@ -382,9 +380,61 @@ pub fn run(out: PathBuf) {
             at(if name.ends_with("itself") { 3600 } else { 250 }, Box::new(move || state(&o, name)));
         }
     }
+    if want("18") {
+        // the icon by the clock: working, done, itself again; written to dot.txt. Then the pictures (from the internet)
+        fn note(o: &Path, what: &'static str) {
+            let o = o.to_path_buf();
+            with_app(move |a| {
+                let line = format!("{what}: tray {:?}, card {}\n", a.tray_look, a.card_visible());
+                use std::io::Write;
+                let _ = std::fs::OpenOptions::new().create(true).append(true).open(o.join("dot.txt")).and_then(|mut f| f.write_all(line.as_bytes()));
+            });
+        }
+        for (wait, what, f) in [
+            (300u64, "working", (|a: &mut App| a.live(0, "Открываю…")) as fn(&mut App)),
+            (700, "done", |a| a.live(1, "Готово")),
+            (3200, "problem", |a| a.live(2, "Не нашёл такую программу")),
+            (700, "answer", |a| a.live(3, "Сейчас 15:30")),
+        ] {
+            let o = out.clone();
+            at(wait, Box::new(move || with_app(f)));
+            at(600, Box::new(move || note(&o, what)));
+            if what == "done" {
+                let o = out.clone();
+                at(2900, Box::new(move || note(&o, "3 s later")));
+            }
+        }
+        at(100, Box::new(|| with_app(|a| {
+            a.hide_pill();
+            a.new_chat();
+            a.turns.push(answer("Как выглядит красная панда?", "**Красная панда** — рыжий зверёк чуть больше кошки, с пушистым полосатым хвостом.\n<<<PICS>>> Red panda | Красная панда\n<<<NEXT>>> Где она живёт? | Что она ест?", true));
+            a.find_pics();
+            a.render();
+        })));
+        at(6000, shot("18-pics.png"));
+    }
+    if want("19") {
+        // a picture sent with the question: waiting, then a usual long answer
+        at(300, Box::new(|| with_app(move |a| {
+            a.new_chat();
+            let mut t = answer("Что это за картина?", "", true);
+            t.waiting = true;
+            t.shots = std::env::var("NORTEX_DEMO_IMAGE").ok().and_then(|p| image::open(p).ok()).map(|i| i.thumbnail(420, 420).to_rgba8()).map(|i| super::make_image(i.width(), i.height(), &i)).into_iter().collect();
+            a.turns.push(t);
+            a.composer = Some(Composer::FollowUp);
+            a.render();
+        })));
+        at(700, shot("19-waiting.png"));
+        at(100, Box::new(|| with_app(move |a| {
+            let t = a.turns.last_mut().unwrap();
+            t.waiting = false;
+            t.text = "**«Женщина с зонтиком»** — Клод Моне, 1875 год.\n\nНа картине жена художника Камилла и их сын Жан на прогулке. Моне написал её за несколько часов на открытом воздухе, поэтому мазки быстрые и лёгкие.\n\n- **Стиль:** импрессионизм\n- **Где хранится:** Национальная галерея искусства, Вашингтон\n- **Размер:** 100 × 81 см\n<<<NEXT>>> Расскажи о Моне | Другие его картины".into();
+            a.render();
+        })));
+        at(700, shot("19-answer.png"));
+    }
     if want("14") {
-        // the history with a few talks (written to the demo's own data folder), the empty window
-        // that offers them, the first start
+        // the history with a few talks (written to the demo's own data folder), the first start
         at(300, Box::new(|| with_app(move |a| {
             a.history.clear();
             for (q, t) in [("[скриншот] - Реши задачу", ANSWER), ("Кто написал «Капитанскую дочку»?", "**А. С. Пушкин**, 1836 год."), ("Переведи: доброе утро", "**Good morning**"), ("Столица Молдовы?", "**Кишинёв**")] {
@@ -393,10 +443,6 @@ pub fn run(out: PathBuf) {
             a.new_chat();
             a.show_composer("", Composer::Free, false);
         })));
-        at(300, Box::new(|| size(380.0, 220.0)));
-        at(500, shot("14-recent-380x220.png"));
-        at(100, Box::new(|| size(400.0, 460.0)));
-        at(500, shot("14-recent-400x460.png"));
         at(100, Box::new(|| with_app(move |a| a.toggle_history())));
         at(600, shot("14-history.png"));
         at(100, Box::new(|| with_app(move |a| {
@@ -417,7 +463,6 @@ pub fn run(out: PathBuf) {
             a.news_pending = false;
             a.refresh_notice();
         })));
-        at(100, Box::new(|| size(380.0, 220.0)));
     }
     if want("6") {
         // light theme
@@ -515,7 +560,6 @@ pub fn run(out: PathBuf) {
         }));
         at(500, shot("11-web.png"));
         at(100, Box::new(|| with_app(move |a| a.toggle_sources(0))));
-        at(100, Box::new(|| size(380.0, 320.0)));
         at(500, shot("11-web-sources.png"));
         at(100, Box::new(|| {
             with_app(move |a| {
@@ -527,7 +571,6 @@ pub fn run(out: PathBuf) {
             })
         }));
         at(500, shot("11-web-nolinks.png"));
-        at(100, Box::new(|| size(380.0, 220.0)));
     }
     if want("8") {
         // the area picker with its panel over a test picture (NORTEX_DEMO_IMAGE), and the
@@ -729,18 +772,6 @@ pub fn run(out: PathBuf) {
             with_app(move |a| {
                 a.ink.clear();
                 a.ink_show();
-                a.task_lines = vec!["Задача: сделай сайт-визитку".into(), "Посмотрю, что в папке.".into(), "→ Создаёт index.html".into(), "⚠ Разреши в окне Claude Code: Создаёт index.html".into()];
-                let body = a.task_lines.join("\n");
-                a.task_show(1, "ждёт твоего разрешения", &body);
-            })
-        }));
-        let o = out.clone();
-        at(700, Box::new(move || {
-            with_app(move |a| {
-                if let Some(w) = &a.task_win {
-                    grab(w.window(), &o, "12-task.png");
-                    let _ = w.hide();
-                }
             })
         }));
     }
@@ -751,25 +782,6 @@ pub fn run(out: PathBuf) {
                 if let Some(img) = image::RgbaImage::from_raw(buf.width(), buf.height(), buf.as_bytes().to_vec()) {
                     let _ = img.save(o.join(name));
                 }
-            }
-        }
-        for kind in 0..=5 {
-            for (state, level, dark) in [(2, 0.2f32, true), (2, 0.9, false), (3, 0.0, true)] {
-                let o = out.clone();
-                at(250, Box::new(move || {
-                    if let Ok(d) = EarDot::new() {
-                        d.global::<Theme>().set_dark(dark);
-                        d.set_kind(kind);
-                        d.set_state(state);
-                        d.set_level(level);
-                        let _ = d.show();
-                        slint::Timer::single_shot(std::time::Duration::from_millis(450), move || {
-                            grab13(d.window(), &o, &format!("13-mascot-{kind}-{state}-{}.png", if dark { "dark" } else { "light" }));
-                            let _ = d.hide();
-                        });
-                    }
-                }));
-                at(300, Box::new(|| {}));
             }
         }
         let o = out.clone();
@@ -810,6 +822,54 @@ pub fn run(out: PathBuf) {
         at(400, Box::new(|| size(400.0, 3200.0)));
         let o = out.clone();
         at(900, Box::new(move || snap(&o, "13-settings-tall.png")));
+    }
+    if want("17") {
+        // answers that are hard to fit: a word with no place to break, long lists, code, a formula, a table
+        const HARD: [&str; 6] = [
+            "Файл здесь: C:\\Users\\Student\\Desktop\\Nortex Assist\\Тестовая_копия_очень_длинное_имя_папки_без_пробелов\\nortex-assist-1.6.1-test-name.exe\n\nЗапусти его и проверь.",
+            "Проверь **https://example.com/a/very/long/address/that/never/breaks/because/it/has/no/spaces/at/all?with=parameters&and=more** сам.\n\n- `std::collections::HashMap<std::string::String, std::vec::Vec<std::string::String>>::with_capacity_and_hasher`\n- обычный пункт списка, в котором довольно много слов и который должен перейти на вторую строку",
+            "## Заголовок-с-очень-длинным-словом-превысокомногорассмотрительствующий-достопримечательность\n\n1. Первый пункт с длинным объяснением, которое занимает несколько строк, потому что слов тут много.\n2. превысокомногорассмотрительствующийдостопримечательностьвысокопревосходительство\n\n> Цитата, которая тоже достаточно длинная и должна переноситься по словам внутри рамки.",
+            "Ответ: 18.\n\n```cpp\nstd::cout << *(p + 9) + *(*(m + 1) + 3) << std::endl; // очень длинная строка кода с комментарием\n```\n\n$$x_{1,2} = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a} = \\frac{4 \\pm \\sqrt{16 + 20}}{2} = \\frac{4 \\pm 6}{2}$$",
+            "Сравнение:\n\n| Параметр | Первый вариант | Второй вариант | Третий вариант |\n|---|---|---|---|\n| Цена | 1000 рублей в месяц | 2000 рублей в месяц | бесплатно |\n| Скорость | высокая | средняя | низкая |",
+            "Исправление готово: тестовая копия собрана, все 9 тестов прошли. Проверьте её живым микрофоном, а не обычную программу.\n\n1. Закройте обычный Nortex через значок в трее.\n2. Запустите тестовую копию.\n3. В её настройках «Голос и помощник» заново запишите имя «Зиро».\n\nЕсли он сработает зря или не услышит имя, скажите, в какой момент это было. В копии ведётся журнал, и по нему можно понять причину.\n<<<NEXT>>> Что в журнале | Проверь имя заново | Готовь обновление",
+        ];
+        for (i, text) in HARD.into_iter().enumerate() {
+            at(100, Box::new(move || {
+                with_app(move |a| {
+                    a.new_chat();
+                    a.turns.push(answer("Что_за_вопрос_без_единого_пробела_который_не_помещается_в_одну_строку_окна?", text, true));
+                    a.composer = Some(Composer::FollowUp);
+                    a.render();
+                    a.ui().set_notice_title("".into());
+                });
+                size(380.0, 520.0);
+            }));
+            let o = out.clone();
+            at(500, Box::new(move || snap(&o, &format!("17-hard-{i}.png"))));
+            // the narrowest window with big letters
+            at(50, Box::new(|| {
+                with_app(move |a| a.ui().set_text_scale(1.5));
+                size(300.0, 720.0);
+            }));
+            let o = out.clone();
+            at(500, Box::new(move || snap(&o, &format!("17-hard-{i}-narrow.png"))));
+            // the same in the history
+            at(50, Box::new(move || {
+                with_app(move |a| {
+                    let ui = a.ui();
+                    ui.set_text_scale(1.0);
+                    ui.set_history_items(slint::ModelRc::new(slint::VecModel::from(vec![super::HistItem { title: "Вопрос".into(), ..Default::default() }])));
+                    ui.set_history_q("Вопрос".into());
+                    ui.set_history_blocks(slint::ModelRc::new(slint::VecModel::from(super::App::blocks_of(text, "#6d5df6"))));
+                    ui.set_history_sel(0);
+                    ui.set_history_open(true);
+                });
+                size(680.0, 560.0);
+            }));
+            let o = out.clone();
+            at(500, Box::new(move || snap(&o, &format!("17-hard-{i}-history.png"))));
+            at(50, Box::new(|| with_app(move |a| a.ui().set_history_open(false))));
+        }
     }
     at(500, Box::new(|| {
         let _ = slint::quit_event_loop();

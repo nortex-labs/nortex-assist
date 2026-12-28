@@ -38,10 +38,15 @@ impl Profile {
     /// From the recordings of the name. The allowed difference comes from how much they differ
     /// from each other.
     pub fn new(name: String, templates: Vec<Features>) -> Profile {
+        // a recording of something else (a cough, half of the word) is unlike most of the others: left out
+        let like = |a: &Features| templates.iter().filter(|b| distance(a, b) < f32::MAX).count();
+        let good: Vec<Features> = templates.iter().filter(|t| like(t) * 2 > templates.len()).cloned().collect();
+        let templates = if good.len() < 2 { templates } else { good };
         let worst = templates
             .iter()
             .enumerate()
             .map(|(i, a)| templates.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, b)| distance(a, b)).fold(f32::MAX, f32::min))
+            .filter(|d| *d < f32::MAX)
             .fold(0.0, f32::max);
         Profile { name, templates, threshold: worst * 1.2, learned: Vec::new() }
     }
@@ -55,8 +60,12 @@ impl Profile {
     /// The name at the start of the phrase, maybe with the request right after it ("Минти, открой…"):
     /// (difference, where the name ends in samples).
     pub fn find(&self, sound: &[i16]) -> (f32, usize) {
-        let (raw, first) = voiced_frames(sound);
         let mut best = (f32::MAX, sound.len());
+        // a sniff is as close to a short name as the name itself
+        if !has_voice(sound) {
+            return best;
+        }
+        let (raw, first) = voiced_frames(sound);
         for t in self.templates.iter().chain(&self.learned) {
             let l = t.len();
             let (lo, hi) = (l * 7 / 10, (l * 14 / 10).min(raw.len()));
@@ -89,7 +98,17 @@ impl Profile {
     }
 
     pub fn load(dir: &std::path::Path) -> Option<Profile> {
-        let p: Profile = serde_json::from_slice(&std::fs::read(dir.join("wake.json")).ok()?).ok()?;
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("wake.json")).ok()?).ok()?;
+        // up to 1.6.1 one odd recording made the limit endless: anything was the name, and the file
+        // could not be read again
+        let broken = v["threshold"].is_null();
+        if broken {
+            v["threshold"] = 0.0.into();
+        }
+        let mut p: Profile = serde_json::from_value(v).ok()?;
+        if broken {
+            p = Profile { learned: p.learned, ..Profile::new(p.name, p.templates) };
+        }
         (!p.templates.is_empty()).then_some(p)
     }
 
@@ -236,6 +255,27 @@ fn voiced_frames(sound: &[i16]) -> (Features, usize) {
     (frames[first..=last].iter().map(|f| f.0).collect(), first)
 }
 
+/// Someone's voice is in it, not only breath: vowels repeat themselves 70-400 times a second, a sniff,
+/// a sigh or a rustle does not. Measured: at most 1 such frame in 76 made-up sniffs, 7 and more in words.
+pub fn has_voice(sound: &[i16]) -> bool {
+    const LONGEST: usize = RATE as usize / 70;
+    // without the rumble of breath on the microphone
+    let x: Vec<f32> = sound.windows(2).map(|w| w[1] as f32 - 0.97 * w[0] as f32).collect();
+    let power = |s: &[f32]| s.iter().map(|v| v * v).sum::<f32>();
+    let frames: Vec<&[f32]> = x.windows(WIN + LONGEST).step_by(HOP).collect();
+    let loudest = frames.iter().map(|f| power(&f[..WIN])).fold(0.0, f32::max);
+    let repeats = |f: &&&[f32]| {
+        let own = power(&f[..WIN]);
+        own > loudest * 0.01
+            && (RATE as usize / 400..=LONGEST).any(|lag| {
+                let moved = &f[lag..lag + WIN];
+                let same: f32 = f[..WIN].iter().zip(moved).map(|(a, b)| a * b).sum();
+                same > 0.4 * (own * power(moved)).sqrt()
+            })
+    };
+    frames.iter().filter(repeats).nth(3).is_some()
+}
+
 /// Without the microphone's colour (the average of the phrase).
 fn normalized(f: &[[f32; CEPS]]) -> Features {
     let mut mean = [0.0f32; CEPS];
@@ -311,6 +351,41 @@ mod tests {
         let (d, cut) = p.find(&both);
         assert!(d <= p.threshold * SLACK, "{d}");
         assert!((cut as i64 - (0.66 * RATE as f64) as i64).abs() < 3000, "{cut}");
+    }
+
+    #[test]
+    fn a_sniff_is_not_a_voice() {
+        // hiss that swells and fades, on top of a slow rumble
+        let mut seed = 1u32;
+        let sniff: Vec<i16> = (0..8000)
+            .map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let t = i as f32 / 8000.0;
+                let hiss = (seed >> 16) as f32 / 32768.0 - 1.0;
+                ((hiss * 6000.0 + (i as f32 * 0.012).sin() * 3000.0) * (t * std::f32::consts::PI).sin()) as i16
+            })
+            .collect();
+        assert!(!has_voice(&sniff));
+        // even next to recordings just like it
+        let p = Profile::new("Зиро".into(), vec![features(&sniff); SAMPLES]);
+        assert!(!p.matches(&sniff));
+        assert!(has_voice(&word(150.0, 220.0, 0.5)));
+    }
+
+    #[test]
+    fn one_odd_recording_does_not_open_the_door() {
+        let mut t: Vec<Features> = [0.6, 0.65, 0.7, 0.62].iter().map(|&s| features(&word(300.0, 1400.0, s))).collect();
+        t.push(features(&word(300.0, 1400.0, 0.2)));
+        let p = Profile::new("Олег".into(), t.clone());
+        assert!(p.threshold.is_finite() && p.templates.len() == 4);
+        assert!(p.matches(&word(300.0, 1400.0, 0.66)) && !p.matches(&word(2200.0, 500.0, 0.66)));
+        // the file such a recording left behind is read and put right
+        let dir = std::env::temp_dir().join(format!("nortex-wake-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Profile { name: "Олег".into(), templates: t, threshold: f32::INFINITY, learned: Vec::new() }.save(&dir).unwrap();
+        let p = Profile::load(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(p.name == "Олег" && p.threshold.is_finite() && p.threshold > 0.0);
     }
 
     #[test]

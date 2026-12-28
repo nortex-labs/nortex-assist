@@ -159,7 +159,8 @@ pub enum Cmd {
     /// The same from a song named ("": what plays); `site`: "soundcloud", "youtube", "" where it plays
     SimilarTo { name: String, site: &'static str },
     /// All the browser's tabs but the one shown: asked about first.
-    CloseOthers,
+    /// closes the tabs but the named ones: "" the one shown now, "первой", "последней", "ютуба"
+    CloseOthers(String),
     /// The mouse to the middle of the screen.
     MouseCenter,
     /// "лайк": the like button of the page in front
@@ -1394,7 +1395,20 @@ fn without_send(text: &str) -> Option<String> {
 
 /// "Stop listening."
 pub fn is_stop(text: &str) -> bool {
-    ["хватит слушать", "не слушай", "перестань слушать", "больше не слушай", "не слушай меня"].contains(&normalize(text).as_str())
+    const AROUND: [&str; 18] = ["минти", "ну", "пожалуйста", "давай", "мне", "все", "всё", "так", "ладно", "да", "а", "и", "меня", "больше", "уже", "нас", "можешь", "сейчас"];
+    // not `normalize`: there "слушай" is a word to leave out
+    let t = text.to_lowercase();
+    let mut words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !AROUND.contains(w)).collect();
+    // "слушай, отключись"
+    if words.len() > 1 && words[0] == "слушай" {
+        words.remove(0);
+    }
+    let core = words.join(" ");
+    [
+        "хватит слушать", "хватит подслушивать", "не слушай", "не слушать", "не подслушивай", "перестань слушать", "перестань подслушивать", "прекрати слушать", "прекращай слушать", "закончи слушать", "отключись", "отключайся",
+        "выключись", "выключайся", "выключи прослушку", "выключи прослушивание", "отключи прослушку", "отключи прослушивание", "останови прослушку", "останови прослушивание",
+    ]
+    .contains(&core.as_str())
 }
 
 /// Record the name anew.
@@ -1751,7 +1765,10 @@ pub fn open_claude_in(p: &Project, session: &str) -> Result<(), String> {
 /// What to ask before doing it, when it cannot be undone easily.
 pub fn confirm_question(cmd: &Cmd) -> Option<String> {
     match cmd {
-        Cmd::CloseOthers => Some("Закрыть остальные вкладки?".into()),
+        Cmd::CloseOthers(keep) => Some(match keep.as_str() {
+            "" => "Закрыть остальные вкладки?".into(),
+            k => format!("Закрыть все вкладки, кроме «{k}»?"),
+        }),
         Cmd::Close(name) => Some(format!("Закрыть «{name}»?")),
         Cmd::Lock => Some("Заблокировать компьютер?".into()),
         Cmd::Confirm(q, _) => Some(q.clone()),
@@ -1792,8 +1809,9 @@ pub fn is_no(text: &str) -> bool {
 /// Neither "да" nor "нет": a sound of the room ("Okay." out of a video), "вот", "так". A question
 /// goes on waiting after it, and it is never taken for a consent.
 pub fn is_noise(text: &str) -> bool {
-    const NOTHING: [&str; 22] = [
+    const NOTHING: [&str; 34] = [
         "о", "ой", "а", "и", "вот", "ну", "э", "эм", "мм", "ммм", "так", "короче", "ладно", "это", "oh", "uh", "um", "mhm", "so", "well", "right", "the",
+        "ах", "ох", "ух", "эх", "фу", "уф", "ага", "алло", "ah", "ohh", "huh", "hm",
     ];
     let t = text.to_lowercase();
     is_nod(text) || t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).all(|w| NOTHING.contains(&w))
@@ -2043,7 +2061,8 @@ pub fn ai_prompt(said: &str, before: Option<(&str, &str)>, unaddressed: bool, co
          - Игры в Steam ищи по точному английскому названию («контр страйк два» → Counter-Strike 2, «дота» → Dota 2).\n\
          - Распознавание пишет имена кириллицей и с ошибками. Исполнителей, треки, игры, программы ищи так, как их пишут \
          в оригинале: латиницей, если имя не русское («бато» → bato, «скриптонит» — по-русски); похожее на слово с ошибкой \
-         («батл» рядом с музыкой) — вероятнее имя (bato). Сомневаешься — ищи латиницей.\n\
+         («батл» рядом с музыкой) — вероятнее имя (bato). Сомневаешься — ищи латиницей. Латиницей только имя, остальные слова запроса не переводи \
+         («мэйби бэйби про династию» → MAYBE BABY династия).\n\
          - После type с enter:true или url страница меняется, старые номера элементов не годятся: в steps после такого \
          шага не добавляй click по номерам — только ожидание результата (следующую команду пользователь скажет сам), \
          либо click с target по описанию.\n\
@@ -2109,7 +2128,7 @@ pub fn ai_prompt(said: &str, before: Option<(&str, &str)>, unaddressed: bool, co
          {{\"do\":\"draw\",\"text\":\"…\"}} — нарисовать или написать что-то поверх экрана;\n\
          {{\"do\":\"ink_clear\"}} — убрать всё нарисованное поверх экрана; {{\"do\":\"ink_undo\"}} — убрать последний рисунок;\n\
          {{\"do\":\"point\",\"text\":\"…\"}} — показать на экране, где находится кнопка или настройка;\n\
-         {{\"do\":\"phrase\",\"text\":\"громкость 40\"}} — готовая команда словами из списка выше;\n\
+         {{\"do\":\"phrase\",\"text\":\"громкость 40\"}} — готовая команда словами из списка выше. Несколько вкладок закрывай только ею: «закрой все вкладки кроме первой» (или «кроме этой», «кроме <название>»), не крестиками;\n\
          {{\"do\":\"screen\"}} — решить, проверить или объяснить то, что на экране;\n\
          {{\"do\":\"wrong\"}} — пользователь говорит, что последнее сделано не то (без уточнения, что нужно);\n\
          {{\"do\":\"done\",\"text\":\"…\"}} — просьба выполнена целиком (итог в 2–7 словах); {{\"do\":\"fail\",\"text\":\"…\"}} — сделать нельзя, коротко почему;\n\
@@ -2295,7 +2314,15 @@ fn one_from_ai(v: &serde_json::Value, elems: &[crate::screen::Elem]) -> Option<V
     Some(match v["do"].as_str()? {
         "click" => match elem {
             Some(e) => vec![Cmd::ClickAt { x: e.x, y: e.y, name: e.name.clone(), how, risky: crate::screen::is_risky(&e.name) }],
-            None => vec![Cmd::Click { target: field("target")?, how }],
+            None => {
+                let target = field("target")?;
+                // "первый результат" is a place in the list, not a name: chosen once the page is there
+                let t = normalize(&target);
+                match crate::quick::quick(&format!("включи {t}")) {
+                    Some(c @ Cmd::Pick(_)) if ["результат", "видео", "ролик"].iter().any(|w| t.contains(w)) => vec![c],
+                    _ => vec![Cmd::Click { target, how }],
+                }
+            }
         },
         "type" => {
             let text = v["text"].as_str().map(|t| t.trim_end_matches('\n').to_string()).filter(|t| !t.trim().is_empty())?;
@@ -3040,7 +3067,7 @@ pub fn encode_query(q: &str) -> String {
 
 /// It may take long: not to be run on the window's own thread.
 pub fn slow(c: &Cmd) -> bool {
-    matches!(c, Cmd::Open(_) | Cmd::Focus(_) | Cmd::Close(_) | Cmd::Url(_) | Cmd::Search { .. } | Cmd::FindInPage(_) | Cmd::Type(_) | Cmd::ClickAt { .. } | Cmd::TypeAt { .. } | Cmd::NowPlaying | Cmd::Similar | Cmd::SimilarTo { .. } | Cmd::Scroll(_) | Cmd::CloseOthers | Cmd::MouseCenter)
+    matches!(c, Cmd::Open(_) | Cmd::Focus(_) | Cmd::Close(_) | Cmd::Url(_) | Cmd::Search { .. } | Cmd::FindInPage(_) | Cmd::Type(_) | Cmd::ClickAt { .. } | Cmd::TypeAt { .. } | Cmd::NowPlaying | Cmd::Similar | Cmd::SimilarTo { .. } | Cmd::Scroll(_) | Cmd::CloseOthers(_) | Cmd::MouseCenter)
 }
 
 /// `run` for a thread of its own: programs from the Start menu are opened through COM.
@@ -3057,7 +3084,7 @@ pub fn run_apart(cmd: &Cmd) -> Result<String, String> {
 /// Carry out a command (all but `Switch`, which is the app's own). `Ok` is what the pill says.
 pub fn run(cmd: &Cmd) -> Result<String, String> {
     if crate::native::dry()
-        && matches!(cmd, Cmd::Close(_) | Cmd::CloseTab(_) | Cmd::CloseOthers | Cmd::MouseCenter | Cmd::CloseWindow | Cmd::Minimize | Cmd::Maximize | Cmd::Scroll(_) | Cmd::Power(_) | Cmd::Lock | Cmd::Volume { .. } | Cmd::Brightness { .. } | Cmd::Open(_) | Cmd::Focus(_) | Cmd::Media(_) | Cmd::Play(_) | Cmd::PlaySc(_))
+        && matches!(cmd, Cmd::Close(_) | Cmd::CloseTab(_) | Cmd::CloseOthers(_) | Cmd::MouseCenter | Cmd::CloseWindow | Cmd::Minimize | Cmd::Maximize | Cmd::Scroll(_) | Cmd::Power(_) | Cmd::Lock | Cmd::Volume { .. } | Cmd::Brightness { .. } | Cmd::Open(_) | Cmd::Focus(_) | Cmd::Media(_) | Cmd::Play(_) | Cmd::PlaySc(_))
     {
         return Ok("Вхолостую".into());
     }
@@ -3109,7 +3136,7 @@ pub fn run(cmd: &Cmd) -> Result<String, String> {
         }
         Cmd::Scroll(notches) => crate::screen::scroll(*notches)?,
         Cmd::MouseCenter => crate::screen::mouse_to_center()?,
-        Cmd::CloseOthers => crate::tabs::close_others()?,
+        Cmd::CloseOthers(keep) => crate::tabs::close_others(keep)?,
         Cmd::Type(text) => {
             type_text(text);
             done
@@ -3625,7 +3652,7 @@ mod tests {
 
     #[test]
     fn a_sound_is_no_answer() {
-        for said in ["Okay.", "Окей.", "ок", "Oh.", "вот", "Ну так", "хорошо", ""] {
+        for said in ["Okay.", "Окей.", "ок", "Oh.", "вот", "Ну так", "хорошо", "А?", "Ах.", ""] {
             assert!(!is_yes(said) && !is_no(said) && is_noise(said), "{said}");
         }
         // an answer or another request is not a sound
@@ -3905,6 +3932,12 @@ mod tests {
         // not guessed from a phrase that only sounds alike
         assert!(!matches!(parse("сотри весь тест"), Some(Cmd::Erase(true))));
         assert_eq!(parse("закрой ютуб"), Some(Cmd::CloseTab("ютуб".into())));
+        for s in ["Всё, не слушай меня.", "Не слушай", "Хватит меня слушать", "Слушай, отключись", "Больше не слушай, пожалуйста", "перестань слушать", "Выключи прослушку"] {
+            assert!(is_stop(s), "{s}");
+        }
+        for s in ["Слушай", "Слушай меня", "Включи послушать", "Не слушай эту песню", "Отключись от звонка", "Выключи музыку"] {
+            assert!(!is_stop(s), "{s}");
+        }
         assert_eq!(parse("закрой браузер"), Some(Cmd::Close("браузер".into())));
         assert_eq!(site_word("ютуб").as_deref(), Some("youtube"));
         assert_eq!(site_word("саундклауд").as_deref(), Some("soundcloud"));
@@ -3924,6 +3957,8 @@ mod tests {
         assert_eq!(got[1], Cmd::TypeAt { x: 10, y: 20, text: "bato".into(), enter: true });
         // after the search the page is new: the click by the old list is dropped
         assert_eq!(got.len(), 2);
+        assert_eq!(from_ai_all("{\"do\":\"click\",\"target\":\"первый результат\"}", &[]), Some(vec![Cmd::Pick(crate::quick::Pick::Nth(1))]));
+        assert_eq!(from_ai_all("{\"do\":\"click\",\"target\":\"первый вариант\"}", &[]), Some(vec![Cmd::Click { target: "первый вариант".into(), how: 0 }]));
         assert_eq!(from_ai_all("{\"do\":\"close\",\"name\":\"youtube\"}", &[]), Some(vec![Cmd::CloseTab("youtube".into())]));
         assert_eq!(from_ai_all("{\"do\":\"switch\",\"model\":\"sonnet\"}", &[]), Some(vec![Cmd::Switch(Provider::Claude, Some("sonnet"))]));
         assert_eq!(from_ai_all("{\"do\":\"card\",\"size\":\"full\"}", &[]), Some(vec![Cmd::CardSize(9)]));

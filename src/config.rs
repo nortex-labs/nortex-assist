@@ -148,12 +148,15 @@ pub struct Config {
     pub no_update_check: bool,
     /// The tray icon is shown unless this is set.
     pub hide_tray: bool,
+    /// the program (its path) whose icon was already put by the clock: once, the user may hide it again
+    pub tray_placed: String,
     pub theme: String,
     pub accent: String,
     /// Own accent colour as "#RRGGBB" (used when `accent` is "custom").
     pub accent_custom: String,
     pub opacity: Option<f32>,
-    pub bounds: Option<Rect>,
+    /// the top left corner of the chat window, once dragged
+    pub chat_at: Option<(i32, i32)>,
     /// Own system prompt; empty means the built-in one.
     pub prompt: String,
     /// "smart" (one key does it all, the default for new installs) or "classic" (separate keys,

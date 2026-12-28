@@ -680,9 +680,9 @@ pub fn acquire_single_instance() -> bool {
     if std::env::var("NORTEX_DATA_DIR").is_ok() {
         return true;
     }
-    // the lab's copies differ by their ports
+    // the lab's copies differ by their ports (one more next to the user's own test copy)
     #[cfg(feature = "lab")]
-    if std::env::var("NORTEX_LAB_PORT").is_ok_and(|p| p != "8790") {
+    if std::env::var("NORTEX_LAB_PORT").is_ok() {
         return true;
     }
     unsafe {
@@ -735,6 +735,17 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         let _ = key.delete_value(NAME);
         Ok(())
     }
+}
+
+/// Windows 11 hides a new tray icon under the arrow. Takes ours out of there, by the clock; false: Windows
+/// has no record of the icon yet (or keeps none, Windows 10). Only the record of this very program.
+pub fn tray_by_the_clock() -> bool {
+    use winreg::{enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE}, RegKey};
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let exe = exe.display().to_string();
+    let Ok(all) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Control Panel\NotifyIconSettings") else { return false };
+    let ours = all.enum_keys().flatten().filter_map(|k| all.open_subkey_with_flags(k, KEY_READ | KEY_WRITE).ok());
+    ours.filter(|k| k.get_value::<String, _>("ExecutablePath").is_ok_and(|p| p.eq_ignore_ascii_case(&exe))).filter(|k| k.set_value("IsPromoted", &1u32).is_ok()).count() > 0
 }
 
 pub fn open_url(url: &str) {
